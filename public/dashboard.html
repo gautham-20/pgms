@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PGMS - Dashboard</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="script.js" defer></script>
+</head>
+<body>
+
+    <header>
+        <h2 id="welcome">PGMS Dashboard</h2>
+
+        <div>
+            <button id="notificationBtn">Notifications</button>
+            <button id="logoutBtn">Logout</button>
+        </div>
+    </header>
+
+    <nav id="navigation"></nav>
+
+    <main>
+        <p id="message" role="status"></p>
+        <section id="content"></section>
+    </main>
+
+    <aside id="notificationPanel" hidden>
+        <h3>Notifications</h3>
+        <div id="notificationList"></div>
+    </aside>
+
+    <div id="toast" hidden role="status"></div>
+
+</body>
+</html>
