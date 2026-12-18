@@ -9,6 +9,7 @@ const {
 const router = express.Router();
 const foodAccess = require("../middleware/food");
 const sequelize = require("../config/db");
+const { adjustBills } = require("../services/final-rent");
 
 router.use(auth("warden"));
 
@@ -268,9 +269,11 @@ router.patch("/vacating/:id", async function (req, res) {
 
     if (!["approved", "rejected"].includes(status)) return res.status(400).json({ message: "Invalid status" });
     const result = await sequelize.transaction(async transaction => {
+        await PG.findByPk(req.user.pg_id, { transaction, lock: transaction.LOCK.UPDATE });
         const resident = await User.findOne({ where: { id: req.params.id, pg_id: req.user.pg_id, role: "resident", status: "approved", vacating_status: "pending" }, transaction, lock: transaction.LOCK.UPDATE });
         if (!resident) return { code: 404, message: "Vacating request not found" };
         await resident.update({ vacating_status: status }, { transaction });
+        if (status === "approved") await adjustBills(resident, transaction);
         await Notification.create({ user_id: resident.id, message: "Vacating request " + status }, { transaction });
         return { code: 200, message: "Vacating request updated" };
     });
@@ -285,10 +288,11 @@ router.patch("/checkout/:id", async function (req, res) {
         if (!resident) return { code: 404, message: "Approved vacating request not found" };
         const today = require("../services/food").schedule().today;
         if (!resident.vacating_date || resident.vacating_date > today) return { code: 409, message: "Checkout is available on or after the approved vacating date" };
+        await adjustBills(resident, transaction);
         const bills = await RentBill.findAll({ where: { user_id: resident.id, pg_id: resident.pg_id }, transaction, lock: transaction.LOCK.UPDATE });
-        if (!bills.some(b => b.month === today.slice(0,7))) return { code: 409, message: "Ask the owner to generate this month's bill before checkout" };
+        if (!bills.some(b => b.month === resident.vacating_date.slice(0,7))) return { code: 409, message: "Ask the owner to generate the final month's bill before checkout" };
         if (bills.some(b => !["paid", "verified"].includes(b.status))) return { code: 409, message: "Settle and verify all outstanding rent before checkout" };
-        await Allocation.update({ check_out: today }, { where: { user_id: resident.id, check_out: null }, transaction });
+        await Allocation.update({ check_out: resident.vacating_date }, { where: { user_id: resident.id, check_out: null }, transaction });
         await resident.update({ status: "inactive", room_id: null, vacating_status: "completed" }, { transaction });
         return { code: 200, message: "Checkout completed" };
     });

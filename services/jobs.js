@@ -20,7 +20,27 @@ async function jobs() {
                 await c.update({ escalated: true }, { transaction });
             }); } catch (error) { console.error("Escalation " + complaint.id + ":", error.message); }
         }
-        const { tomorrow, hour } = schedule();
+        const { today, tomorrow, hour } = schedule();
+        // One day-before reminder and one due/overdue reminder per day,
+        // independent of the PG food plan. Completed checkouts stop reminders.
+        const departures = await User.findAll({
+            where: { role: "resident", status: "approved", vacating_status: "approved",
+                vacating_date: { [Op.lte]: tomorrow } }
+        });
+        for (const resident of departures) {
+            try {
+                const wardens = await User.findAll({ where: { pg_id: resident.pg_id, role: "warden", status: "approved" } });
+                const date = resident.vacating_date;
+                const message = date > today ? "Checkout scheduled tomorrow (" + date + ")." :
+                    "Checkout due since " + date + ". Check rent settlement and complete administrative checkout.";
+                for (const person of [resident, ...wardens]) {
+                    const event_key = "checkout:" + resident.id + ":" + today + ":" + person.id;
+                    await Notification.findOrCreate({ where: { event_key }, defaults: {
+                        user_id: person.id, message: (person.id === resident.id ? "" : resident.name + ": ") + message
+                    } });
+                }
+            } catch (error) { console.error("Checkout reminder " + resident.id + ":", error.message); }
+        }
         if (hour >= 18) {
             const users = await User.findAll({ where: { status: "approved", role: ["warden", "resident"] } });
             for (const user of users) {

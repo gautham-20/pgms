@@ -3,6 +3,8 @@ const auth = require("../middleware/auth");
 const sequelize = require("../config/db");
 const { PG, User, Room, RentBill, RentCollection, Notification } = require("../models");
 const { schedule } = require("../services/food");
+const { prorate, dueDate, roundMoney, refundDue } = require("../services/billing");
+const { adjustBills } = require("../services/final-rent");
 
 const billIncludes = [
     { model: User, attributes: ["id", "name"] },
@@ -12,8 +14,12 @@ const billIncludes = [
     ] }
 ];
 
-function listBills(where) {
-    return RentBill.findAll({ where, include: billIncludes, order: [["month", "DESC"], ["id", "DESC"]] });
+async function listBills(where) {
+    const rows = await RentBill.findAll({ where, include: billIncludes, order: [["month", "DESC"], ["id", "DESC"]] });
+    return rows.map(row => {
+        const bill = row.toJSON();
+        return { ...bill, refund_due: refundDue(bill, bill.collections) };
+    });
 }
 
 router.get("/mine", auth("resident", true), async (req, res) => {
@@ -32,32 +38,39 @@ router.get("/pgs/:id", auth("owner"), async (req, res) => {
 });
 
 router.post("/pgs/:id/generate", auth("owner"), async (req, res) => {
-    const month = schedule().today.slice(0, 7);
+    const currentMonth = schedule().today.slice(0, 7);
     const result = await sequelize.transaction(async transaction => {
         const pg = await PG.findOne({ where: { id: req.params.id, owner_id: req.user.id }, transaction, lock: transaction.LOCK.UPDATE });
         if (!pg) return { code: 404, message: "PG not found" };
         const residents = await User.findAll({ where: { pg_id: pg.id, role: "resident", status: "approved" }, include: [Room], transaction });
-        let created = 0, existing = 0, skipped = 0;
+        let created = 0, existing = 0, skipped = 0, adjusted = 0;
         for (const resident of residents) {
+            const departure = resident.vacating_status === "approved" ? resident.vacating_date : null;
+            // If administrative checkout is delayed into a later month, issue
+            // the missing final-month bill rather than charging after departure.
+            const month = departure && departure.slice(0, 7) < currentMonth ? departure.slice(0, 7) : currentMonth;
+            adjusted += await adjustBills(resident, transaction);
             if (!resident.room || resident.room.pg_id !== pg.id || resident.room.rent == null) { skipped++; continue; }
             const food_charge = pg.food_type === "mandatory" || (pg.food_type === "optional" && resident.food_opted) ? Number(pg.food_charge) : 0;
-            const { prorate, dueDate } = require("../services/billing");
-            const room_rent = prorate(Number(resident.room.rent), month, resident.joined_on);
-            const chargedFood = prorate(food_charge, month, resident.joined_on);
-            const total = Math.round((room_rent + chargedFood) * 100) / 100;
+            const monthly_room_rate = Number(resident.room.rent);
+            const billing_end = departure && departure.slice(0, 7) === month ? departure : null;
+            const room_rent = prorate(monthly_room_rate, month, resident.joined_on, billing_end);
+            const chargedFood = prorate(food_charge, month, resident.joined_on, billing_end);
+            const total = roundMoney(room_rent + chargedFood);
             const [bill, isNew] = await RentBill.findOrCreate({
                 where: { user_id: resident.id, month },
-                defaults: { pg_id: pg.id, room_rent, food_charge: chargedFood, total, due_date: dueDate(month), ...(total === 0 ? { status: "verified", paid_at: new Date() } : {}) }, transaction
+                defaults: { pg_id: pg.id, room_rent, food_charge: chargedFood, total, monthly_room_rate, monthly_food_rate: food_charge, billing_end, due_date: dueDate(month), ...(total === 0 ? { status: "verified", paid_at: new Date() } : {}) }, transaction
             });
             if (isNew) {
                 created++;
                 await Notification.create({ user_id: resident.id, message: "Rent bill for " + month + ": Rs. " + bill.total }, { transaction });
             } else existing++;
         }
-        let message = created ? created + " rent bill(s) created for " + month :
-            existing && !skipped ? "All eligible residents already have rent bills for " + month :
-            "No new rent bills created for " + month;
+        let message = created ? created + " rent bill(s) created" :
+            existing && !skipped ? "All eligible residents already have rent bills" :
+            "No new rent bills created";
         if (existing && (created || skipped)) message += ". " + existing + " already existed";
+        if (adjusted) message += ". " + adjusted + " final bill(s) adjusted";
         if (skipped) message += ". " + skipped + " resident(s) skipped due to missing room or rent";
         if (!residents.length) message += ". No approved residents";
         return { code: 200, message };
@@ -122,11 +135,31 @@ router.patch("/collections/:id", auth("owner"), async (req, res) => {
             await bill.update({ status: "verified", paid_at: now }, { transaction });
         } else {
             await collection.update({ status, verified_by: req.user.id, rejected_at: new Date(), rejection_reason: reason.trim() }, { transaction });
-            await bill.update({ status: "disputed", paid_at: null }, { transaction });
+            await bill.update(Number(bill.total) === 0 ? { status: "verified", paid_at: new Date() } : { status: "disputed", paid_at: null }, { transaction });
         }
         await Notification.create({ user_id: bill.user_id, message: "Rent for " + bill.month + " " + status + (status === "rejected" ? ": " + reason.trim() : "") }, { transaction });
         if (collection.collected_by !== req.user.id) await Notification.create({ user_id: collection.collected_by, message: "Rent collection for " + bill.month + " " + status }, { transaction });
         return { code: 200, message: "Collection " + status };
+    });
+    res.status(result.code).json({ message: result.message });
+});
+
+// Record an actual refund manually, retaining all original payment receipts.
+router.post("/bills/:id/refund", auth("owner"), async (req, res) => {
+    const reference = req.body?.reference;
+    if (typeof reference !== "string" || !reference.trim() || reference.length > 150)
+        return res.status(400).json({ message: "Enter the actual refund receipt reference" });
+    const result = await sequelize.transaction(async transaction => {
+        const bill = await RentBill.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!bill) return { code: 404, message: "Bill not found" };
+        const pg = await PG.findOne({ where: { id: bill.pg_id, owner_id: req.user.id }, transaction });
+        if (!pg) return { code: 403, message: "Access denied" };
+        const collections = await RentCollection.findAll({ where: { bill_id: bill.id }, transaction });
+        const amount = refundDue(bill, collections);
+        if (!amount) return { code: 409, message: "No verified overpayment to refund" };
+        await bill.update({ refund_amount: roundMoney(Number(bill.refund_amount || 0) + amount), refund_reference: reference.trim(), refunded_at: new Date(), refunded_by: req.user.id }, { transaction });
+        await Notification.create({ user_id: bill.user_id, message: "Refund recorded for " + bill.month + ": Rs. " + amount }, { transaction });
+        return { code: 200, message: "Refund recorded" };
     });
     res.status(result.code).json({ message: result.message });
 });

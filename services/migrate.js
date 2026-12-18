@@ -16,6 +16,13 @@ async function migrate() {
     await sequelize.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0');
     await sequelize.query('ALTER TABLE complaints ADD COLUMN IF NOT EXISTS closure_reason TEXT');
     await sequelize.query('ALTER TABLE rent_bills ADD COLUMN IF NOT EXISTS due_date DATE');
+    for (const [column, type] of Object.entries({
+        monthly_room_rate: "DECIMAL(10,2)", monthly_food_rate: "DECIMAL(10,2)",
+        original_room_rent: "DECIMAL(10,2)", original_food_charge: "DECIMAL(10,2)",
+        billing_end: "DATE", refund_amount: "DECIMAL(10,2) NOT NULL DEFAULT 0",
+        refund_reference: "VARCHAR(150)", refunded_at: "TIMESTAMPTZ", refunded_by: "INTEGER"
+    })) await sequelize.query("ALTER TABLE rent_bills ADD COLUMN IF NOT EXISTS " + column + " " + type);
+
     await sequelize.query("UPDATE rent_bills SET due_date = (to_date(month || '-01', 'YYYY-MM-DD') + interval '1 month - 1 day')::date WHERE due_date IS NULL");
     await sequelize.query("CREATE UNIQUE INDEX IF NOT EXISTS one_open_allocation_per_user ON allocations (user_id) WHERE check_out IS NULL");
     await sequelize.query("INSERT INTO allocations (user_id, room_id, pg_id, check_in, \"createdAt\", \"updatedAt\") SELECT id, room_id, pg_id, COALESCE(joined_on, (now() AT TIME ZONE 'Asia/Kolkata')::date), now(), now() FROM users WHERE role='resident' AND status='approved' AND room_id IS NOT NULL ON CONFLICT DO NOTHING");

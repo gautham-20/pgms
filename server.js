@@ -103,6 +103,7 @@ async function start() {
 
         await sequelize.sync();
         await require("./services/migrate")();
+        await require("./services/final-rent").reconcileApprovedVacating();
         console.log("Database tables ready");
 
         await createOwner();

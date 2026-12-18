@@ -75,7 +75,7 @@ function formatIST(value) {
 
 const timestampColumns = new Set([
     "createdAt", "updatedAt", "paid_at", "collected_at", "verified_at",
-    "rejected_at", "reviewed_at", "status_changed_at"
+    "rejected_at", "reviewed_at", "status_changed_at", "refunded_at"
 ]);
 
 // Create button
@@ -543,7 +543,9 @@ function summaryCards(items) {
 function rentSummary(bills) {
     const total = bills.reduce((sum, bill) => sum + Number(bill.total), 0);
     const verified = bills.filter(bill => ["verified", "paid (older record)", "paid"].includes(bill.status)).reduce((sum, bill) => sum + Number(bill.total), 0);
-    summaryCards([["Total billed (all listed months)", money(total)], ["Settled", money(verified)], ["Not yet settled", money(total - verified)]]);
+    const refundDue = bills.reduce((sum, bill) => sum + Number(bill.refund_due || 0), 0);
+    const refunded = bills.reduce((sum, bill) => sum + Number(bill.refund_amount || 0), 0);
+    summaryCards([["Total billed (all listed months)", money(total)], ["Settled", money(verified)], ["Not yet settled", money(total - verified)], ["Refund due", money(refundDue)], ["Refund recorded", money(refunded)]]);
 }
 
 function rentColumns(showResident = true) {
@@ -553,13 +555,19 @@ function rentColumns(showResident = true) {
         column("room_rent", "Room rent", { money: true }),
         column("food_charge", "Food charge", { money: true }),
         column("total", "Total", { money: true }),
+        column("billing_end", "Final bill through"),
+        column("original_total", "Before adjustment", { money: true }),
+        column("refund_due", "Refund due", { money: true }),
+        column("refund_amount", "Refund recorded", { money: true }),
+        column("refund_reference", "Refund receipt"),
+        column("refunded_at", "Refunded at"),
         column("status", "Status", { badge: true }), column("paid_at", "Paid at")
     ];
 }
 
 async function ownerBills(pgId) {
     page("Rent Bills");
-    content.appendChild(button("Generate This Month's Bills", () => save("/api/rent/pgs/" + pgId + "/generate", "POST", {}, () => ownerBills(pgId))));
+    content.appendChild(button("Generate / Refresh Rent Bills", () => save("/api/rent/pgs/" + pgId + "/generate", "POST", {}, () => ownerBills(pgId))));
     const bills = await api("/api/rent/pgs/" + pgId);
     bills.forEach(decorateBill);
     rentSummary(bills);
@@ -569,12 +577,20 @@ async function ownerBills(pgId) {
             button("Verify", () => reviewCollection(bill, "verified", () => ownerBills(pgId))),
             button("Reject", () => reviewCollection(bill, "rejected", () => ownerBills(pgId)))
         ];
+        if (Number(bill.refund_due) > 0) return [button("Record Refund", () => {
+            const reference = prompt("After refunding " + money(bill.refund_due) + ", enter the actual refund receipt reference");
+            if (reference === null) return;
+            if (!reference.trim()) throw new Error("Refund reference required");
+            return save("/api/rent/bills/" + bill.id + "/refund", "POST", { reference }, () => ownerBills(pgId));
+        })];
         return [];
     });
     showCollectionHistory(bills);
 }
 
 function decorateBill(bill) {
+    bill.original_total = bill.original_room_rent == null && bill.original_food_charge == null ? null :
+        Math.round((Number(bill.original_room_rent || 0) + Number(bill.original_food_charge || 0)) * 100) / 100;
     bill.resident = bill.user?.name || "-";
     const attempts = (bill.collections || []).slice().sort((a, b) => new Date(b.collected_at) - new Date(a.collected_at));
     const latest = attempts.find(item => item.status === "collected" || item.status === "verified") || attempts[0];

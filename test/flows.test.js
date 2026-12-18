@@ -99,6 +99,15 @@ test("PG rules under concurrent API requests (requires a disposable TEST_DATABAS
         assert.equal(generated.status, 200);
         const bill = await RentBill.findOne({ where: { user_id: resident.id, pg_id: pg.id } });
         assert.ok(bill);
+        // Approve same-day departure after the bill already exists.
+        const today = schedule().today;
+        await resident.update({ vacating_date: today, vacating_status: "pending" });
+        assert.equal((await send("/api/warden/vacating/", warden.id, { status: "approved" }, resident.id)).status, 200);
+        await bill.reload();
+        const { prorate } = require("../services/billing");
+        assert.equal(Number(bill.room_rent), prorate(5000, today.slice(0,7), today, today));
+        assert.equal(bill.billing_end, today);
+        assert.equal((await send("/api/warden/checkout/", warden.id, {}, resident.id)).status, 409);
         const otherWarden = await User.findOne({ where: { pg_id: pg2.id, role: "warden", status: "approved" } });
         const forbidden = await rentRequest("/api/rent/bills/" + bill.id + "/collect", otherWarden, "POST",
             { amount: bill.total, method: "cash", reference: "Receipt-other" });
@@ -106,13 +115,14 @@ test("PG rules under concurrent API requests (requires a disposable TEST_DATABAS
         const collected = await rentRequest("/api/rent/bills/" + bill.id + "/collect", warden, "POST",
             { amount: bill.total, method: "cash", reference: "Receipt-" + unique });
         assert.equal(collected.status, 200);
+        assert.equal((await send("/api/warden/checkout/", warden.id, {}, resident.id)).status, 409);
         const residentView = await rentRequest("/api/rent/mine", resident, "GET");
         assert.equal((await residentView.json())[0].status, "collected");
         const collection = await RentCollection.findOne({ where: { bill_id: bill.id, status: "collected" } });
         const verified = await rentRequest("/api/rent/collections/" + collection.id, owner, "PATCH", { status: "verified" });
         assert.equal(verified.status, 200);
         assert.equal((await RentBill.findByPk(bill.id)).status, "verified");
-        const anotherBill = await RentBill.create({ user_id: resident.id, pg_id: pg.id, month: "2026-11", room_rent: 5000, food_charge: 0, total: 5000 });
+        const anotherBill = await RentBill.create({ user_id: resident.id, pg_id: pg.id, month: today.slice(0,7) === "2026-11" ? "2026-10" : "2026-11", room_rent: 5000, food_charge: 0, total: 5000 });
         assert.equal((await rentRequest("/api/rent/bills/" + anotherBill.id + "/collect", warden, "POST", { amount: 5000, method: "cash", reference: "Receipt-2" })).status, 200);
         const disputedCollection = await RentCollection.findOne({ where: { bill_id: anotherBill.id, status: "collected" } });
         assert.equal((await rentRequest("/api/rent/collections/" + disputedCollection.id, owner, "PATCH", { status: "rejected", reason: "Cash handover mismatch" })).status, 200);
@@ -121,6 +131,12 @@ test("PG rules under concurrent API requests (requires a disposable TEST_DATABAS
         assert.equal(await RentCollection.count({ where: { bill_id: anotherBill.id } }), 2);
         await Feedback.create({ user_id: resident.id, pg_id: pg.id, week: "2026-12-14", rating: 4 });
         await assert.rejects(Feedback.create({ user_id: resident.id, pg_id: pg.id, week: "2026-12-14", rating: 3 }));
+        assert.equal((await send("/api/warden/checkout/", warden.id, {}, resident.id)).status, 409);
+        const lastCollection = await RentCollection.findOne({ where: { bill_id: anotherBill.id, status: "collected" } });
+        assert.equal((await rentRequest("/api/rent/collections/" + lastCollection.id, owner, "PATCH", { status: "verified" })).status, 200);
+        assert.equal((await send("/api/warden/checkout/", warden.id, {}, resident.id)).status, 200);
+        assert.equal((await User.findByPk(resident.id)).status, "inactive");
+        assert.equal((await User.findByPk(resident.id)).room_id, null);
     } finally {
         if (server) await new Promise(resolve => server.close(resolve));
         await sequelize.close();
