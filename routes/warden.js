@@ -3,7 +3,7 @@ const auth = require("../middleware/auth");
 
 const {
     User, PG, Room, Complaint, Menu, FoodSkipping,
-    Feedback, Announcement, Notification
+    Feedback, Announcement, Notification, RentBill, Allocation
 } = require("../models");
 
 const router = express.Router();
@@ -19,7 +19,7 @@ router.get("/residents", async function (req, res) {
             pg_id: req.user.pg_id,
             role: "resident"
         },
-        attributes: { exclude: ["password"] }
+        attributes: { exclude: ["password", "token_version"] }
     });
 
     res.json(residents);
@@ -34,10 +34,14 @@ router.patch("/residents/:id/food", async function (req, res) {
     const resident = await User.findOne({ where: { id: req.params.id, pg_id: req.user.pg_id, role: "resident", status: "approved" } });
     if (!resident) return res.status(404).json({ message: "Resident not found" });
     await sequelize.transaction(async transaction => {
+        await PG.findByPk(pg.id, { transaction, lock: transaction.LOCK.UPDATE });
+        await resident.reload({ transaction, lock: transaction.LOCK.UPDATE });
+        if (resident.status !== "approved") throw Object.assign(new Error("Resident is no longer active"), { status: 409 });
+        if (resident.food_opted === food_opted) return;
         await resident.update({ food_opted }, { transaction });
         // Remove current/future skipping choices when unsubscribing; preserve history.
         if (!food_opted) await FoodSkipping.destroy({ where: { user_id: resident.id, pg_id: pg.id, date: { [require("sequelize").Op.gte]: require("../services/food").schedule().today } }, transaction });
-        await Notification.create({ user_id: resident.id, message: "Food preference changed to " + (food_opted ? "With Food (+ Rs. 2000/month)" : "Without Food") }, { transaction });
+        await Notification.create({ user_id: resident.id, message: "Food preference changed to " + (food_opted ? "With Food (+ Rs. " + pg.food_charge + "/month)" : "Without Food") }, { transaction });
     });
     res.json({ message: "Food preference updated" });
 });
@@ -53,73 +57,63 @@ router.get("/rooms", async function (req, res) {
 
 // Approve resident and allocate room
 router.patch("/residents/:id", async function (req, res) {
-    const { room_id, status } = req.body;
+    const { room_id, status, food_opted } = req.body;
 
-    const resident = await User.findOne({
-        where: {
-            id: req.params.id,
-            pg_id: req.user.pg_id,
-            role: "resident",
-            status: "pending"
-        }
-    });
-
-    if (!resident) {
-        return res.status(404).json({
-            message: "Pending resident not found"
-        });
-    }
-
-    if (status === "approved") {
-        const room = await Room.findOne({
-            where: {
-                id: room_id,
-                pg_id: req.user.pg_id
-            }
-        });
-
-        if (!room) {
-            return res.status(404).json({
-                message: "Room not found"
-            });
-        }
-
-        const occupied = await User.count({
-            where: {
-                room_id: room.id,
-                role: "resident",
-                status: "approved"
-            }
-        });
-
-        if (occupied >= room.capacity) {
-            return res.status(400).json({
-                message: "Room is full"
-            });
-        }
-
-        await resident.update({
-            status: "approved",
-            room_id: room.id
-        });
-
-    } else if (status === "rejected") {
-        await resident.update({
-            status: "rejected"
-        });
-
-    } else {
+    if (!["approved", "rejected"].includes(status)) {
         return res.status(400).json({
             message: "Invalid status"
         });
     }
 
-    await Notification.create({
-        user_id: resident.id,
-        message: "Your registration is " + status
+    // Lock the room first. Other approvals for this room must wait until this
+    // transaction has counted occupants and committed the assignment.
+    const result = await sequelize.transaction(async function (transaction) {
+        const pg = await PG.findByPk(req.user.pg_id, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!pg) return { code: 404, message: "PG not found" };
+        let room;
+        if (status === "approved") {
+            room = await Room.findOne({
+                where: { id: room_id, pg_id: req.user.pg_id },
+                transaction: transaction,
+                lock: transaction.LOCK.UPDATE
+            });
+            if (!room) return { code: 404, message: "Room not found" };
+        }
+
+        const resident = await User.findOne({
+            where: {
+                id: req.params.id,
+                pg_id: req.user.pg_id,
+                role: "resident",
+                status: "pending"
+            },
+            transaction: transaction,
+            lock: transaction.LOCK.UPDATE
+        });
+        if (!resident) return { code: 404, message: "Pending resident not found" };
+
+        if (status === "approved") {
+            const occupied = await User.count({
+                where: { room_id: room.id, role: "resident", status: "approved" },
+                transaction: transaction
+            });
+            if (occupied >= room.capacity) return { code: 400, message: "Room is full" };
+            if (food_opted !== undefined && typeof food_opted !== "boolean") return { code: 400, message: "Invalid food preference" };
+            const joined_on = require("../services/food").schedule().today;
+            await resident.update({ status: "approved", room_id: room.id, joined_on, food_opted: pg.food_type === "mandatory" || (pg.food_type === "optional" && (food_opted ?? resident.food_opted)) }, { transaction });
+            await Allocation.create({ user_id: resident.id, room_id: room.id, pg_id: pg.id, check_in: joined_on }, { transaction });
+        } else {
+            await resident.update({ status: "rejected" }, { transaction: transaction });
+        }
+
+        await Notification.create({
+            user_id: resident.id,
+            message: "Your registration is " + status
+        }, { transaction: transaction });
+        return { code: 200, message: "Resident status updated" };
     });
 
-    res.json({ message: "Resident status updated" });
+    res.status(result.code).json({ message: result.message });
 });
 
 // View complaints
@@ -218,20 +212,25 @@ router.get("/feedbacks", foodAccess, async function (req, res) {
     res.json(feedbacks);
 });
 
+// Wardens can read the same notice board as residents, scoped to their PG.
+router.get("/announcements", async (req, res) => {
+    res.json(await Announcement.findAll({ where: { pg_id: req.user.pg_id }, order: [["createdAt", "DESC"], ["id", "DESC"]] }));
+});
 // Publish announcement
 router.post("/announcements", async function (req, res) {
     const { message } = req.body;
 
-    if (!message || !message.trim()) {
+    if (typeof message !== "string" || !message.trim() || message.length > 5000) {
         return res.status(400).json({
             message: "Announcement required"
         });
     }
 
+    await sequelize.transaction(async transaction => {
     await Announcement.create({
         pg_id: req.user.pg_id,
-        message: message
-    });
+        message: message.trim()
+    }, { transaction });
 
     const residents = await User.findAll({
         where: {
@@ -248,7 +247,8 @@ router.post("/announcements", async function (req, res) {
         };
     });
 
-    await Notification.bulkCreate(notifications);
+    await Notification.bulkCreate(notifications, { transaction });
+    });
 
     res.status(201).json({
         message: "Announcement published"
@@ -259,65 +259,33 @@ router.post("/announcements", async function (req, res) {
 router.patch("/vacating/:id", async function (req, res) {
     const { status } = req.body;
 
-    const resident = await User.findOne({
-        where: {
-            id: req.params.id,
-            pg_id: req.user.pg_id,
-            role: "resident",
-            status: "approved",
-            vacating_status: "pending"
-        }
+    if (!["approved", "rejected"].includes(status)) return res.status(400).json({ message: "Invalid status" });
+    const result = await sequelize.transaction(async transaction => {
+        const resident = await User.findOne({ where: { id: req.params.id, pg_id: req.user.pg_id, role: "resident", status: "approved", vacating_status: "pending" }, transaction, lock: transaction.LOCK.UPDATE });
+        if (!resident) return { code: 404, message: "Vacating request not found" };
+        await resident.update({ vacating_status: status }, { transaction });
+        await Notification.create({ user_id: resident.id, message: "Vacating request " + status }, { transaction });
+        return { code: 200, message: "Vacating request updated" };
     });
-
-    if (!resident) {
-        return res.status(404).json({
-            message: "Vacating request not found"
-        });
-    }
-
-    if (!["approved", "rejected"].includes(status)) {
-        return res.status(400).json({
-            message: "Invalid status"
-        });
-    }
-
-    await resident.update({
-        vacating_status: status
-    });
-
-    await Notification.create({
-        user_id: resident.id,
-        message: "Vacating request " + status
-    });
-
-    res.json({ message: "Vacating request updated" });
+    res.status(result.code).json({ message: result.message });
 });
 
 // Complete checkout after resident leaves
 router.patch("/checkout/:id", async function (req, res) {
-    const resident = await User.findOne({
-        where: {
-            id: req.params.id,
-            pg_id: req.user.pg_id,
-            role: "resident",
-            status: "approved",
-            vacating_status: "approved"
-        }
+    const result = await sequelize.transaction(async transaction => {
+        await PG.findByPk(req.user.pg_id, { transaction, lock: transaction.LOCK.UPDATE });
+        const resident = await User.findOne({ where: { id: req.params.id, pg_id: req.user.pg_id, role: "resident", status: "approved", vacating_status: "approved" }, transaction, lock: transaction.LOCK.UPDATE });
+        if (!resident) return { code: 404, message: "Approved vacating request not found" };
+        const today = require("../services/food").schedule().today;
+        if (!resident.vacating_date || resident.vacating_date > today) return { code: 409, message: "Checkout is available on or after the approved vacating date" };
+        const bills = await RentBill.findAll({ where: { user_id: resident.id, pg_id: resident.pg_id }, transaction, lock: transaction.LOCK.UPDATE });
+        if (!bills.some(b => b.month === today.slice(0,7))) return { code: 409, message: "Ask the owner to generate this month's bill before checkout" };
+        if (bills.some(b => !["paid", "verified"].includes(b.status))) return { code: 409, message: "Settle and verify all outstanding rent before checkout" };
+        await Allocation.update({ check_out: today }, { where: { user_id: resident.id, check_out: null }, transaction });
+        await resident.update({ status: "inactive", room_id: null, vacating_status: "completed" }, { transaction });
+        return { code: 200, message: "Checkout completed" };
     });
-
-    if (!resident) {
-        return res.status(404).json({
-            message: "Approved vacating request not found"
-        });
-    }
-
-    await resident.update({
-        status: "inactive",
-        room_id: null,
-        vacating_status: "completed"
-    });
-
-    res.json({ message: "Checkout completed" });
+    res.status(result.code).json({ message: result.message });
 });
 
 module.exports = router;

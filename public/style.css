@@ -305,6 +305,31 @@ th {
 }
 
 /* Notifications */
+.notification-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  padding: 7px;
+  vertical-align: middle;
+}
+.notification-icon svg { width: 23px; height: 23px; }
+.notification-count {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 12px;
+  background: var(--danger);
+  color: white;
+  font-size: 11px;
+  line-height: 20px;
+  text-align: center;
+}
 #notificationPanel,
 #toast {
   position: fixed;

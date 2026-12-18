@@ -1,6 +1,7 @@
 const express = require("express");
 const auth = require("../middleware/auth");
 const { Complaint, ComplaintLike, User, PG, Notification } = require("../models");
+const sequelize = require("../config/db");
 
 const router = express.Router();
 
@@ -53,48 +54,31 @@ router.get("/complaints", async function (req, res) {
 // Toggle like on a complaint ("I am also facing this issue")
 router.post("/complaints/:id/like", async function (req, res) {
     if (req.user.role !== "resident") return res.status(403).json({ message: "Residents only" });
-    const complaint = await Complaint.findByPk(req.params.id);
-
-    if (!complaint) {
-        return res.status(404).json({ message: "Complaint not found" });
-    }
-
-    // Residents/wardens can only like complaints from their own PG
-    if (req.user.role !== "owner" && complaint.pg_id !== req.user.pg_id) {
-        return res.status(403).json({ message: "Access denied" });
-    }
-
-    if (complaint.status === "Fixed" || complaint.user_id === req.user.id) return res.status(400).json({ message: "Cannot join this complaint" });
-    const existing = await ComplaintLike.findOne({
-        where: {
-            complaint_id: complaint.id,
-            user_id: req.user.id
+    const result = await sequelize.transaction(async transaction => {
+        // Serialize toggles on this complaint, including two clicks by one user.
+        const complaint = await Complaint.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!complaint) return { code: 404, message: "Complaint not found" };
+        if (complaint.pg_id !== req.user.pg_id) return { code: 403, message: "Access denied" };
+        if (complaint.status === "Fixed" || complaint.user_id === req.user.id) return { code: 400, message: "Cannot join this complaint" };
+        const where = { complaint_id: complaint.id, user_id: req.user.id };
+        const existing = await ComplaintLike.findOne({ where, transaction });
+        let liked;
+        if (existing) {
+            await existing.destroy({ transaction });
+            liked = false;
+        } else {
+            await ComplaintLike.create(where, { transaction });
+            liked = true;
+            const warden = await User.findOne({ where: { pg_id: complaint.pg_id, role: "warden", status: "approved" }, transaction });
+            const pg = await PG.findByPk(complaint.pg_id, { transaction });
+            const ids = [warden?.id, pg?.owner_id].filter(Boolean);
+            await Notification.bulkCreate(ids.map(id => ({ user_id: id, message: req.user.name + " also faces: " + complaint.title })), { transaction });
         }
+        const like_count = await ComplaintLike.count({ where: { complaint_id: complaint.id }, transaction });
+        return { code: 200, liked, like_count };
     });
-
-    let liked;
-
-    if (existing) {
-        await existing.destroy();
-        liked = false;
-    } else {
-        await ComplaintLike.create({
-            complaint_id: complaint.id,
-            user_id: req.user.id
-        });
-        liked = true;
-        const warden = await User.findOne({ where: { pg_id: complaint.pg_id, role: "warden", status: "approved" } });
-        const pg = await PG.findByPk(complaint.pg_id);
-        const ids = [warden?.id, pg?.owner_id].filter(Boolean);
-        await Notification.bulkCreate(ids.map(id => ({ user_id: id, message: req.user.name + " also faces: " + complaint.title })));
-
-    }
-
-    const like_count = await ComplaintLike.count({
-        where: { complaint_id: complaint.id }
-    });
-
-    res.json({ liked: liked, like_count: like_count });
+    if (result.code !== 200) return res.status(result.code).json({ message: result.message });
+    res.json({ liked: result.liked, like_count: result.like_count });
 });
 
 module.exports = router;

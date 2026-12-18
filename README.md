@@ -22,8 +22,8 @@ PGMS addresses these problems through centralized complaint tracking, dual-confi
 - Common complaint dashboard with thumbs-up support for shared issues.
 - Dual-confirmation complaint resolution and automatic escalation to the owner.
 - Daily food menus, weekly food feedback and meal skipping.
-- Dynamic rent calculation based on food eligibility.
-- Notice board and individual in-app notifications.
+- Dynamic rent display, owner-generated monthly bills and warden-recorded collections verified by the owner.
+- Notice board, in-app notifications and optional opt-in browser push alerts.
 - Resident vacating requests and checkout management.
 - PG-specific signup food options and prevention of past vacating dates.
 
@@ -36,7 +36,7 @@ PGMS addresses these problems through centralized complaint tracking, dual-confi
 | Approve wardens | Update complaint status | Confirm complaint resolution |
 | Monitor complaints and escalations | Publish menus and notices | View menus and submit feedback |
 | Configure PG food facilities | Manage food preferences and meal counts | Submit meal-skipping preferences |
-| Monitor PG operations | Process vacating requests and checkout | View rent, notices and notifications |
+| Verify PG rent collections | Record rent collections and manage checkout | View bill and collection status |
 
 ## Technology Stack
 
@@ -101,17 +101,19 @@ The scheduler checks approximately every minute and escalates once per unchanged
 
 Wardens do not select a personal food preference. Food features for residents are restricted according to eligibility, and the warden can change an approved resident's preference in an optional-food PG.
 
-Monthly rent = base room rent + INR 2,000 if food is included.
+Monthly rent = base room rent + the PG-specific food charge if food is included. New arrivals are prorated from their allocation date through the end of that calendar month. Existing residents without a recorded joining date retain the full-month rate. Bills are due on the final day of the billing month. The owner generates a bill for the current month from approved residents and their current rooms. Each bill saves a snapshot of the amount; later rent changes do not change an existing bill. An owner or the assigned PG warden records a **full payment** with amount, method and reference. Warden collections are shown as **Collected** until verified. Direct owner receipts are recorded as final payments, not presented as independent verification. The owner checks cash handed over or the bank record, then **Verifies** or **Rejects** the collection. Rejection shows **Disputed** rather than claiming that the resident still owes money; the reason and attempt remain visible, and a corrected collection can be recorded. No payment gateway or automatic collection is included. Older bills previously marked Paid remain historical records; they are not silently relabelled as verified.
 
 Residents can submit or update tomorrow's meal-skipping preferences before 9 PM IST. Reminders are generated from 6 PM until 9 PM, and wardens receive a summary from 9 PM. Expected meal counts exclude residents who are not eligible for food and those skipping the relevant meal. No submission means expected attendance. Skipping meals does not reduce rent.
 
 ### Notifications and Vacating
 
-Notifications are stored in the database and retrieved by the frontend through polling approximately every five seconds. Users can mark their own notifications as read. Vacating requests accept today or future dates only, with independent backend validation.
+Notifications are stored in the database and retrieved by the frontend through polling approximately every five seconds. The header bell shows the unread count. With VAPID variables configured, a signed-in user can also opt into browser push alerts over HTTPS (or localhost). A service worker delivers those alerts when the dashboard is closed; browser permission and a valid subscription are required. Logout removes that browser's subscription. Users can mark their own notifications as read. Vacating requests accept today or future dates only; checkout is allowed on or after the approved date only after all bills are settled, including the current month. Former residents retain read-only rent history.
+
+All displayed timestamps use `YYYY-MM-DD, HH:mm IST`, including bill payments, collection history, complaint creation and notification times. Calendar-only fields such as feedback week and vacating date remain `YYYY-MM-DD`. The database continues to store its timestamps normally; this is a browser display change.
 
 ## Database Design
 
-The Sequelize models represent ten main entities:
+The Sequelize models represent these entities:
 
 | Model | Purpose |
 | --- | --- |
@@ -125,6 +127,28 @@ The Sequelize models represent ten main entities:
 | Announcement | PG notices |
 | Notification | Individual messages and read status |
 | FoodSkipping | Daily meal-skipping preferences |
+| RentBill | Monthly amount snapshot and manually recorded payment state |
+| RentCollection | Each collection attempt, collector, method and owner decision |
+| PushSubscription | Browser endpoint for optional alerts |
+
+The relationships are defined in `models/index.js`. The previous `config/db.png` depicted an older schema and has been removed. PostgreSQL enforces one approved warden per PG, one feedback per resident per week, and unique room numbers and menu days within a PG. On an existing database, startup stops with a clear error if conflicting records must be resolved before these constraints can be created.
+
+```mermaid
+erDiagram
+    User }o--|| PG : resides_in
+    User }o--o| Room : occupies
+    PG ||--o{ Room : contains
+    PG ||--o{ Complaint : receives
+    Complaint ||--o{ ComplaintLike : supported_by
+    PG ||--o{ Menu : publishes
+    PG ||--o{ Announcement : publishes
+    User ||--o{ Feedback : submits
+    User ||--o{ FoodSkipping : chooses
+    User ||--o{ RentBill : billed
+    RentBill ||--o{ RentCollection : attempts
+    User ||--o{ Notification : receives
+    User ||--o{ PushSubscription : subscribes
+```
 
 ## Project Structure
 
@@ -165,9 +189,13 @@ OWNER_NAME=Owner
 OWNER_EMAIL=owner@example.com
 OWNER_PASSWORD=replace-with-a-strong-password
 PORT=3000
+DB_SSL=false
+# For a provider requiring TLS: DB_SSL=true
+# Optional provider CA file: DB_CA_FILE=/absolute/path/to/provider-ca.crt
+# Optional browser push keys: VAPID_EMAIL, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY
 ```
 
-Never commit `.env` or actual credentials. For Supabase, use your working PostgreSQL connection URL and configure TLS as required by the provider; the bundled `config/db.js` is configured for local PostgreSQL.
+Never commit `.env` or actual credentials. For a hosted PostgreSQL service requiring TLS, set `DB_SSL=true`. A provider CA may be supplied with `DB_CA_FILE`; certificate verification remains enabled. Configure all three VAPID variables to offer browser alerts. Generate a pair with `npx web-push generate-vapid-keys` and keep the private key secret. The public key may be served to the browser.
 
 ```bash
 npm start
@@ -185,6 +213,8 @@ Open http://localhost:3000 (or the port configured in `.env`). On startup the ap
 | GET | `/api/auth/me` | Retrieve authenticated user |
 | POST | `/api/owner/pgs` | Create PG |
 | POST | `/api/owner/rooms` | Create room |
+| PATCH | `/api/owner/pgs/:id` | Edit PG details |
+| PATCH | `/api/owner/rooms/:id` | Edit room details |
 | PATCH | `/api/owner/wardens/:id` | Manage warden approval |
 | PATCH | `/api/warden/residents/:id` | Manage resident approval/allocation |
 | POST | `/api/resident/complaints` | Raise complaint |
@@ -197,6 +227,13 @@ Open http://localhost:3000 (or the port configured in `.env`). On startup the ap
 | POST | `/api/resident/vacating` | Submit vacating request |
 | GET | `/api/notifications` | Retrieve notifications |
 | PATCH | `/api/notifications/:id` | Mark notification as read |
+| POST | `/api/notifications/subscribe` | Save browser push subscription |
+| POST | `/api/rent/pgs/:id/generate` | Generate current month's bills |
+| GET | `/api/rent/pgs/:id` | Owner view of PG bills |
+| GET | `/api/rent/assigned` | Warden views assigned PG bills |
+| POST | `/api/rent/bills/:id/collect` | Owner or assigned warden records payment |
+| PATCH | `/api/rent/collections/:id` | Owner verifies or rejects collection |
+| GET | `/api/rent/mine` | Resident views own bills |
 
 Protected requests use `Authorization: Bearer <token>`.
 
@@ -207,19 +244,34 @@ Push the project to GitHub and configure a Render Node.js web service with build
 ## Verification Checklist
 
 - Verify owner, warden and resident login and approval workflows.
-- Check PG isolation, room allocation and rent calculation.
+- Check PG isolation, simultaneous room and warden approvals, and rent billing.
 - Test complaint creation, shared support, both confirmation outcomes and escalation.
 - Test signup for every role and food plan, including switching selections.
 - Verify meal skipping, reminders and expected meal counts.
 - Confirm past vacating dates cannot be selected or submitted.
-- Verify notification retrieval and read status.
+- Verify notification retrieval, read status, optional browser alerts and logout cleanup.
 
-The corrected signup and vacating logic has been syntax-checked and tested with mocked models in the preceding correction. Full browser integration and live database verification remain necessary. No automated test suite is configured in package.json.
+Run `npm test` for checks that do not need a database. Run `TEST_DATABASE_URL=<disposable-postgresql-url> npm test` for the integration checks; use a dedicated disposable test database, never your production connection. Full browser and production-hosting verification still require your environment.
 
 ## Limitations and Future Enhancements
 
-- Notifications currently use in-app polling; complete background browser/mobile push delivery is not implemented.
-- Scheduled jobs require a running server; sleeping hosting services can miss reminder windows.
-- Food charges are fixed in the application; payment processing and meal-skip discounts are not implemented.
-- Future improvements include configurable food pricing, complete Web Push, rent payment tracking and automated integration tests.
+- Scheduled jobs require a running server; sleeping hosting services can miss reminder windows. Use an always-on process or external scheduler for reliable scheduled delivery.
+- Browser push requires VAPID configuration, HTTPS or localhost, permission, a subscription and a browser with Push API support. It is not a native mobile app notification system.
+- Food charges are configurable per PG (legacy default INR 2,000). Collection is recorded manually and verified by the owner; the application does not process payments or support partial payments or meal-skip discounts.
+- Existing bills cannot be recalculated automatically after a food-plan change. Future improvements include configurable food pricing and historical occupancy records.
 
+
+
+## December 17 correction notes
+
+- Warden → Announcements → Publish Announcement and Notice Board; all notices are scoped to the assigned PG. Owners can also see notices in PG Monitoring.
+- Food charge is editable in Manage PGs. Existing bills are immutable snapshots; preference and price changes affect bills not yet generated. Warden confirms optional food preference at room allocation.
+- Checkout requires a current-month bill and all bills paid or verified. The checkout date is stored in allocation history. Historical allocations cannot be reconstructed: existing active allocations without a known joining date are recorded starting from migration day only.
+- The owner can close an awaiting-confirmation complaint from an inactive resident in PG Monitoring with a mandatory recorded reason.
+- For reliable reminders while the web server sleeps, run `npm run jobs` every minute on an independent always-on scheduler with the same database and push settings. Set `DISABLE_INTERNAL_JOBS=true` on the web server only after that scheduler is working. Missed time windows are not retroactively delivered.
+- Set `TRUST_PROXY_HOPS` to the exact number of trusted reverse proxies in your deployment (leave unset for a direct local server); never trust arbitrary proxy headers.
+- Browser push uses an allowlist of common push provider hosts. Unsupported providers require a deliberate allowlist update.
+- The browser now uses session storage rather than persistent local storage. This reduces persistence, not XSS exposure; a production cookie-based session design is still recommended.
+- Tables paginate in the browser (25 per page); server-side pagination for large installations is not implemented.
+- For forgotten passwords, a trusted operator with database access verifies identity and runs `npm run reset-password -- user@example.com`, securely communicates the generated replacement password, then asks the user to change it in the dashboard. Old sessions are invalidated. Automated email recovery is not configured. Avoid running the command in a public or logged terminal.
+- Back up your database before starting the updated server. Startup adds new fields and allocation records without deleting existing data. If case-insensitive email duplicates already exist, resolve them before retrying migration.

@@ -2,7 +2,7 @@ const sequelize = require("../config/db");
 const { Complaint, ComplaintLike, User, PG, Notification } = require("../models");
 
 // Update status and create notifications together, or roll back both.
-async function transition(complaint, status, reopened = false) {
+async function transition(complaint, status, reopened = false, closureReason = null) {
     await sequelize.transaction(async function (transaction) {
         const current = await Complaint.findByPk(complaint.id, { transaction, lock: transaction.LOCK.UPDATE });
         if (!current || current.status !== complaint.status) {
@@ -10,7 +10,7 @@ async function transition(complaint, status, reopened = false) {
             error.status = 409;
             throw error;
         }
-        await current.update({ status, status_changed_at: new Date(), escalated: false }, { transaction });
+        await current.update({ status, ...(closureReason ? { closure_reason: closureReason } : {}), status_changed_at: new Date(), escalated: false }, { transaction });
         const likes = await ComplaintLike.findAll({ where: { complaint_id: current.id }, transaction });
         const wardens = await User.findAll({ where: { pg_id: current.pg_id, role: "warden", status: "approved" }, transaction });
         const pg = await PG.findByPk(current.pg_id, { transaction });

@@ -13,7 +13,7 @@ router.use(auth("resident"));
 // View profile and room details
 router.get("/profile", async function (req, res) {
     const user = await User.findByPk(req.user.id, {
-        attributes: { exclude: ["password"] },
+        attributes: { exclude: ["password", "token_version"] },
         include: [PG, Room]
     });
 

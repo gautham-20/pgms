@@ -1,7 +1,8 @@
-const token = localStorage.getItem("token");
-let role = localStorage.getItem("role");
+const token = sessionStorage.getItem("token");
+let role = sessionStorage.getItem("role");
 let currentUserId;
 let currentFoodType;
+let currentFoodCharge = 0;
 let currentFoodEnabled;
 
 const content = document.getElementById("content");
@@ -60,6 +61,23 @@ function element(tag, text = "") {
     return item;
 }
 
+// Display instants in one format, regardless of the viewer's device timezone.
+function formatIST(value) {
+    if (!value) return "-";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "-";
+    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+    }).formatToParts(date).map(part => [part.type, part.value]));
+    return parts.year + "-" + parts.month + "-" + parts.day + ", " + parts.hour + ":" + parts.minute + " IST";
+}
+
+const timestampColumns = new Set([
+    "createdAt", "updatedAt", "paid_at", "collected_at", "verified_at",
+    "rejected_at", "status_changed_at"
+]);
+
 // Create button
 function button(text, action) {
     const btn = element("button", text);
@@ -99,9 +117,9 @@ if (loginForm) {
                 formData(loginForm)
             );
 
-            localStorage.setItem("token", result.token);
-            localStorage.setItem("role", result.role);
-            localStorage.setItem("name", result.name);
+            sessionStorage.setItem("token", result.token);
+            sessionStorage.setItem("role", result.role);
+            sessionStorage.setItem("name", result.name);
 
             location.href = "/dashboard.html";
         });
@@ -141,6 +159,7 @@ async function loadPGs() {
 
         option.value = pg.id;
         option.dataset.foodType = pg.food_type;
+        option.dataset.foodCharge = pg.food_charge;
         select.appendChild(option);
     });
     const choice = document.getElementById("foodChoice");
@@ -149,6 +168,8 @@ async function loadPGs() {
 
     function updateFoodChoice() {
         const type = select.selectedOptions[0]?.dataset.foodType;
+        const charge = select.selectedOptions[0]?.dataset.foodCharge || 0;
+        preference.options[1].textContent = "With Food (+ Rs. " + charge + "/month)";
         const resident = signupForm.elements.role.value === "resident";
         const optional = resident && type === "optional";
 
@@ -160,7 +181,7 @@ async function loadPGs() {
 
         info.hidden = !resident || !["none", "mandatory"].includes(type);
         info.textContent = type === "none" ? "This PG offers accommodation without food only."
-            : type === "mandatory" ? "Food is mandatory in this PG (+ Rs. 2000/month)." : "";
+            : type === "mandatory" ? "Food is mandatory in this PG (+ Rs. " + charge + "/month)." : "";
     }
     select.addEventListener("change", updateFoodChoice);
     signupForm.elements.role.addEventListener("change", updateFoodChoice);
@@ -169,10 +190,21 @@ async function loadPGs() {
 }
 
 // Logout
-function logout() {
-    localStorage.removeItem("token");
-    localStorage.removeItem("role");
-    localStorage.removeItem("name");
+async function logout() {
+    // Remove this account's push endpoint before leaving a shared browser.
+    if (token && "serviceWorker" in navigator) {
+        try {
+            const registration = await navigator.serviceWorker.getRegistration("/sw.js");
+            const subscription = await registration?.pushManager.getSubscription();
+            if (subscription) {
+                try { await api("/api/notifications/subscribe", "DELETE", { endpoint: subscription.endpoint }); }
+                finally { await subscription.unsubscribe(); }
+            }
+        } catch (error) { /* Logout remains available if the push service is offline. */ }
+    }
+    sessionStorage.removeItem("token");
+    sessionStorage.removeItem("role");
+    sessionStorage.removeItem("name");
 
     location.href = "/";
 }
@@ -197,7 +229,9 @@ function createForm(fields, action) {
         } else {
             input = element("input");
             input.type = field.type || "text";
-            if (field.min) input.min = field.min;
+            if (field.min !== undefined) input.min = field.min;
+            if (field.type === "number") input.step = "0.01";
+            if (field.value !== undefined) input.value = field.value;
         }
 
         input.name = field.name;
@@ -244,12 +278,16 @@ function createTable(rows, columns, actions) {
 
     table.appendChild(header);
 
-    rows.forEach(function (record) {
+    let currentPage = 0;
+    const pageSize = 25;
+    function renderRows() {
+        while (table.children.length > 1) table.lastChild.remove();
+        rows.slice(currentPage * pageSize, (currentPage + 1) * pageSize).forEach(function (record) {
         const row = element("tr");
 
         columns.forEach(function (column) {
             row.appendChild(
-                element("td", record[column] ?? "-")
+                element("td", timestampColumns.has(column) ? formatIST(record[column]) : record[column] ?? "-")
             );
         });
 
@@ -266,7 +304,24 @@ function createTable(rows, columns, actions) {
         table.appendChild(row);
     });
 
+    }
     content.appendChild(table);
+    renderRows();
+    if (rows.length > pageSize) {
+        const controls = element("div");
+        const label = element("span");
+        const previous = button("Previous", () => { currentPage--; refreshPage(); });
+        const next = button("Next", () => { currentPage++; refreshPage(); });
+        function refreshPage() {
+            previous.disabled = currentPage === 0;
+            next.disabled = (currentPage + 1) * pageSize >= rows.length;
+            label.textContent = " Page " + (currentPage + 1) + " of " + Math.ceil(rows.length / pageSize) + " ";
+            renderRows();
+        }
+        controls.append(previous, label, next);
+        content.appendChild(controls);
+        refreshPage();
+    }
 }
 
 // Send data and refresh page
@@ -329,7 +384,7 @@ async function commonBoard() {
         meta.appendChild(element(
             "span",
             "By " + complaint.author + " (" + complaint.author_role + ") · " +
-            new Date(complaint.createdAt).toLocaleDateString()
+            formatIST(complaint.createdAt)
         ));
 
         const likeBtn = element(
@@ -369,6 +424,7 @@ async function ownerPGs() {
     createForm([
         { name: "name", label: "PG Name" },
         { name: "address", label: "Address" },
+        { name: "food_charge", label: "Monthly Food Charge (Rs.)", type: "number", min: 0, value: 2000 },
         { name: "food_type", label: "Food Facility", options: [{ label: "With Food (Optional)", value: "optional" }, { label: "With Food (Mandatory)", value: "mandatory" }, { label: "Without Food", value: "none" }] }
     ], async function (data) {
         await save("/api/owner/pgs", "POST", data, ownerPGs);
@@ -376,8 +432,9 @@ async function ownerPGs() {
 
     const pgs = await api("/api/owner/pgs");
 
-    createTable(pgs, ["id", "name", "address", "food_type"], function (pg) {
+    createTable(pgs, ["id", "name", "address", "food_type", "food_charge"], function (pg) {
         return [
+            button("Edit", function () { return editPG(pg); }),
             button("Rooms", function () {
                 return ownerRooms(pg.id);
             }),
@@ -388,9 +445,27 @@ async function ownerPGs() {
 
             button("Monitor", function () {
                 return ownerMonitor(pg.id);
-            })
+            }),
+            button("Rent Bills", function () { return ownerBills(pg.id); })
         ];
     });
+}
+
+function editPG(pg) {
+    page("Edit PG");
+    const form = createForm([
+        { name: "name", label: "PG Name" },
+        { name: "address", label: "Address" },
+        { name: "food_charge", label: "Monthly Food Charge (Rs.)", type: "number", min: 0, value: 2000 },
+        { name: "food_type", label: "Food Facility", options: [
+            { label: "Without Food", value: "none" }, { label: "With Food (Mandatory)", value: "mandatory" },
+            { label: "With Food (Optional)", value: "optional" }
+        ] }
+    ], data => save("/api/owner/pgs/" + pg.id, "PATCH", data, ownerPGs));
+    form.elements.name.value = pg.name;
+    form.elements.address.value = pg.address;
+    form.elements.food_type.value = pg.food_type;
+    form.elements.food_charge.value = pg.food_charge;
 }
 
 // Manage rooms
@@ -416,9 +491,97 @@ async function ownerRooms(pgId) {
 
     const rooms = await api("/api/owner/rooms/" + pgId);
 
-    createTable(rooms, [
-        "id", "room_number", "capacity", "rent"
-    ]);
+    createTable(rooms, ["id", "room_number", "capacity", "rent"], function (room) {
+        return [button("Edit", function () {
+            page("Edit Room");
+            const form = createForm([
+                { name: "room_number", label: "Room Number" },
+                { name: "capacity", label: "Sharing Capacity", options: options([1, 2, 3, 4]) },
+                { name: "rent", label: "Rent per Resident", type: "number" }
+            ], data => save("/api/owner/rooms/" + room.id, "PATCH", data, () => ownerRooms(pgId)));
+            form.elements.room_number.value = room.room_number;
+            form.elements.capacity.value = room.capacity;
+            form.elements.rent.value = room.rent;
+        })];
+    });
+}
+
+async function ownerBills(pgId) {
+    page("Rent Bills");
+    content.appendChild(button("Generate This Month's Bills", () => save("/api/rent/pgs/" + pgId + "/generate", "POST", {}, () => ownerBills(pgId))));
+    const bills = await api("/api/rent/pgs/" + pgId);
+    bills.forEach(decorateBill);
+    createTable(bills, ["month", "due_date", "resident", "room_rent", "food_charge", "total", "status", "collector", "method", "reference", "collected_at", "paid_at"], bill => {
+        if (["pending", "disputed"].includes(bill.status)) return [button("Record Collection", () => collectionForm(bill, () => ownerBills(pgId)))];
+        if (bill.status === "collected") return [
+            button("Verify", () => reviewCollection(bill, "verified", () => ownerBills(pgId))),
+            button("Reject", () => reviewCollection(bill, "rejected", () => ownerBills(pgId)))
+        ];
+        return [];
+    });
+    showCollectionHistory(bills);
+}
+
+function decorateBill(bill) {
+    bill.resident = bill.user?.name || "-";
+    const attempts = (bill.collections || []).slice().sort((a, b) => new Date(b.collected_at) - new Date(a.collected_at));
+    const latest = attempts.find(item => item.status === "collected" || item.status === "verified") || attempts[0];
+    bill.collector = latest?.collector?.name || "-";
+    bill.method = latest?.method || "-";
+    bill.reference = latest?.reference || "-";
+    bill.collected_at = latest?.collected_at || null;
+    if (bill.status === "paid") bill.status = "paid (older record)";
+    return bill;
+}
+
+function showCollectionHistory(bills) {
+    bills.forEach(bill => {
+        const attempts = (bill.collections || []).slice().sort((a, b) => new Date(b.collected_at) - new Date(a.collected_at));
+        if (!attempts.length) return;
+        content.appendChild(element("h3", "Collection history: " + bill.resident + " / " + bill.month));
+        attempts.forEach(item => content.appendChild(element("p",
+            formatIST(item.collected_at) + " · Rs. " + item.amount + " · " + item.method
+            + " · " + (item.reference || "No reference") + " · " + item.status
+            + " · Collected by " + (item.collector?.name || "Unknown")
+            + (item.verified_at ? " · Verified " + formatIST(item.verified_at) : "")
+            + (item.rejected_at ? " · Rejected " + formatIST(item.rejected_at) : "")
+            + (item.rejection_reason ? " · Reason: " + item.rejection_reason : "")
+        )));
+    });
+}
+
+function collectionForm(bill, refresh) {
+    page("Record Rent Collection: " + bill.resident + " / " + bill.month);
+    content.appendChild(element("p", "Record the full amount only: Rs. " + bill.total + ". Warden collections require owner verification; direct owner receipts are final."));
+    const form = createForm([
+        { name: "amount", label: "Amount received", type: "number" },
+        { name: "method", label: "Method", options: [
+            { label: "Cash", value: "cash" }, { label: "UPI", value: "upi" }, { label: "Bank transfer", value: "bank_transfer" }
+        ] },
+        { name: "reference", label: "Transaction or receipt reference" }
+    ], data => save("/api/rent/bills/" + bill.id + "/collect", "POST", data, refresh));
+    form.elements.amount.value = bill.total;
+}
+
+function reviewCollection(bill, status, refresh) {
+    const collection = bill.collections.find(item => item.status === "collected");
+    if (!collection) throw new Error("No collection awaiting verification");
+    let reason;
+    if (status === "rejected") {
+        reason = prompt("Why is this collection being rejected?");
+        if (reason === null) return;
+        if (!reason.trim()) throw new Error("A rejection reason is required");
+    } else if (!confirm("Verify this collection against the cash or bank record?")) return;
+    return save("/api/rent/collections/" + collection.id, "PATCH", { status, reason }, refresh);
+}
+
+async function wardenBills() {
+    page("Rent Collections");
+    const bills = await api("/api/rent/assigned");
+    bills.forEach(decorateBill);
+    createTable(bills, ["month", "resident", "total", "status", "collector", "method", "reference", "collected_at"], bill =>
+        ["pending", "disputed"].includes(bill.status) ? [button("Record Collection", () => collectionForm(bill, wardenBills))] : []);
+    showCollectionHistory(bills);
 }
 
 // Manage wardens
@@ -472,9 +635,15 @@ async function ownerMonitor(pgId) {
 
     content.appendChild(element("h3", "Complaints"));
 
-    createTable(data.complaints, [
-        "title", "description", "status"
-    ]);
+    createTable(data.complaints, ["title", "description", "status", "closure_reason"], complaint => {
+        if (complaint.status !== "Awaiting Confirmation" || complaint.user?.status !== "inactive") return [];
+        return [button("Close former resident complaint", () => {
+            const reason = prompt("Record why the repair is confirmed:");
+            if (reason && reason.trim()) return save("/api/owner/complaints/" + complaint.id + "/close", "PATCH", { reason }, () => ownerMonitor(pgId));
+        })];
+    });
+    content.appendChild(element("h3", "Notice Board"));
+    createTable(data.announcements, ["message", "createdAt"]);
 
     content.appendChild(element("h3", "Food Feedback"));
 
@@ -494,7 +663,7 @@ async function wardenResidents() {
         const room = rooms.find(r => r.id === resident.room_id);
         const withFood = currentFoodType === "mandatory" || (currentFoodType === "optional" && resident.food_opted);
         resident.food = withFood ? "With Food" : "Without Food";
-        resident.monthly_rent = room ? Number(room.rent) + (withFood ? 2000 : 0) : "-";
+        resident.monthly_rent = room ? Number(room.rent) + (withFood ? currentFoodCharge : 0) : "-";
     });
     createTable(residents, [
         "name", "email", "status", "room_id", "food", "monthly_rent"
@@ -502,7 +671,7 @@ async function wardenResidents() {
 
         if (resident.status === "approved" && currentFoodType === "optional") {
             return [button(resident.food_opted ? "Change to Without Food" : "Change to With Food", function () {
-                if (!confirm("Change food preference and monthly rent?")) return;
+                if (!confirm("Change food preference? Existing bills remain unchanged; the new rate applies to future bills.")) return;
                 return save("/api/warden/residents/" + resident.id + "/food", "PATCH", { food_opted: !resident.food_opted }, wardenResidents);
             })];
         }
@@ -519,7 +688,7 @@ async function wardenResidents() {
                     return;
                 }
 
-                createForm([
+                const allocationForm = createForm([
                     {
                         name: "room_id",
                         label: "Select Room",
@@ -529,8 +698,10 @@ async function wardenResidents() {
                                 value: room.id
                             };
                         })
-                    }
+                    },
+                    ...(currentFoodType === "optional" ? [{ name: "food_opted", label: "Confirm resident food preference", options: [{ label: "With Food", value: "true" }, { label: "Without Food", value: "false" }] }] : [])
                 ], async function (data) {
+                    if (data.food_opted !== undefined) data.food_opted = data.food_opted === "true";
                     data.status = "approved";
 
                     await save(
@@ -538,6 +709,7 @@ async function wardenResidents() {
                         "PATCH", data, wardenResidents
                     );
                 });
+                if (allocationForm.elements.food_opted) allocationForm.elements.food_opted.value = String(resident.food_opted);
             }),
 
             button("Reject", function () {
@@ -655,8 +827,9 @@ async function wardenFeedback() {
 }
 
 // Publish announcements
-function wardenAnnouncement() {
-    page("Publish Announcement");
+async function wardenAnnouncement() {
+    page("Announcements");
+    content.appendChild(element("h3", "Publish Announcement"));
 
     createForm([
         { name: "message", label: "Announcement" }
@@ -667,6 +840,9 @@ function wardenAnnouncement() {
             "POST", data, wardenAnnouncement
         );
     });
+    content.appendChild(element("h3", "Notice Board"));
+    const announcements = await api("/api/warden/announcements");
+    createTable(announcements, ["message", "createdAt"]);
 }
 
 // Manage vacating requests
@@ -733,8 +909,8 @@ async function residentProfile() {
         Room: user.room?.room_number || "-",
         "Room Rent": user.room?.rent ?? "-",
         "Food Facility": (user.pg?.food_type === "mandatory" || (user.pg?.food_type === "optional" && user.food_opted)) ? "With Food" : "Without Food",
-        "Food Charge": (user.pg?.food_type === "mandatory" || (user.pg?.food_type === "optional" && user.food_opted)) ? 2000 : 0,
-        "Monthly Rent": user.room ? Number(user.room.rent) + ((user.pg?.food_type === "mandatory" || (user.pg?.food_type === "optional" && user.food_opted)) ? 2000 : 0) : "-",
+        "Food Charge": (user.pg?.food_type === "mandatory" || (user.pg?.food_type === "optional" && user.food_opted)) ? Number(user.pg?.food_charge || 0) : 0,
+        "Current Monthly Rate (future bills)": user.room ? Number(user.room.rent) + ((user.pg?.food_type === "mandatory" || (user.pg?.food_type === "optional" && user.food_opted)) ? Number(user.pg?.food_charge || 0) : 0) : "-",
         Vacating: user.vacating_status || "Not requested"
     };
 
@@ -743,6 +919,14 @@ async function residentProfile() {
             element("p", key + ": " + details[key])
         );
     });
+}
+
+async function residentBills() {
+    page("My Rent Bills");
+    const bills = await api("/api/rent/mine");
+    bills.forEach(decorateBill);
+    createTable(bills, ["month", "due_date", "room_rent", "food_charge", "total", "status", "collector", "method", "reference", "collected_at", "paid_at"]);
+    showCollectionHistory(bills);
 }
 
 // Register and view complaints
@@ -918,10 +1102,13 @@ async function loadNotifications() {
 
     const list = document.getElementById("notificationList");
     const btn = document.getElementById("notificationBtn");
+    const count = document.getElementById("notificationCount");
 
     list.textContent = "";
 
-    btn.textContent = "Notifications (" + notifications.length + ")";
+    count.hidden = notifications.length === 0;
+    count.textContent = notifications.length > 99 ? "99+" : String(notifications.length);
+    btn.setAttribute("aria-label", "Notifications, " + notifications.length + " unread");
 
     const newMessages = [];
 
@@ -932,7 +1119,7 @@ async function loadNotifications() {
             newMessages.push(notification.message);
         }
 
-        list.appendChild(element("p", notification.message));
+        list.appendChild(element("p", notification.message + " · " + formatIST(notification.createdAt)));
 
         list.appendChild(button("Mark as Read", async function () {
             await api(
@@ -961,6 +1148,15 @@ function navigation(label, action) {
         .appendChild(button(label, action));
 }
 
+function changePassword() {
+    page("Change Password");
+    createForm([{ name: "current_password", label: "Current password", type: "password" }, { name: "new_password", label: "New password", type: "password" }], async data => {
+        const result = await api("/api/auth/password", "PATCH", data);
+        alert(result.message);
+        await logout();
+    });
+}
+
 // Initialize dashboard
 async function dashboard() {
 
@@ -974,6 +1170,7 @@ async function dashboard() {
     role = user.role;
     currentUserId = user.id;
     currentFoodType = user.food_type;
+    currentFoodCharge = Number(user.food_charge);
     currentFoodEnabled = user.food_enabled;
 
     document.getElementById("welcome").textContent =
@@ -981,6 +1178,40 @@ async function dashboard() {
 
     document.getElementById("logoutBtn")
         .addEventListener("click", logout);
+
+    if (user.status !== "inactive" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window) {
+        try {
+          const key = await api("/api/notifications/push-key");
+          if (key.publicKey) {
+            const pushBtn = document.getElementById("pushBtn");
+            const existingRegistration = await navigator.serviceWorker.getRegistration("/sw.js");
+            const existingSubscription = await existingRegistration?.pushManager.getSubscription();
+            if (existingSubscription) await api("/api/notifications/subscribe", "POST", existingSubscription.toJSON());
+            else pushBtn.hidden = false;
+            pushBtn.addEventListener("click", () => run(async () => {
+                if (Notification.permission !== "granted" && await Notification.requestPermission() !== "granted") {
+                    throw new Error("Browser notification permission was not granted");
+                }
+                await navigator.serviceWorker.register("/sw.js");
+                // Registration can finish before the worker is active.
+                const activeRegistration = await navigator.serviceWorker.ready;
+                const old = await activeRegistration.pushManager.getSubscription();
+                const subscription = old || await activeRegistration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64Key(key.publicKey) });
+                await api("/api/notifications/subscribe", "POST", subscription.toJSON());
+                showMessage("Browser alerts enabled");
+                pushBtn.hidden = true;
+            }));
+          }
+        } catch (error) { console.error("Browser push:", error.message); }
+    }
+
+    if (user.status === "inactive") {
+        document.getElementById("notificationBtn").hidden = true;
+        navigation("Rent History", residentBills);
+        navigation("Change Password", changePassword);
+        await residentBills();
+        return;
+    }
 
     // Common dashboard is the first tab for every role
     navigation("Common Dashboard", commonBoard);
@@ -991,7 +1222,8 @@ async function dashboard() {
         await commonBoard();
 
     } else if (user.role === "warden") {
-        navigation("Notice Board", wardenAnnouncement);
+        navigation("Announcements", wardenAnnouncement);
+        navigation("Rent Collections", wardenBills);
         navigation("Residents", wardenResidents);
         navigation("Rooms", wardenRooms);
         navigation("Complaints", wardenComplaints);
@@ -1006,6 +1238,7 @@ async function dashboard() {
     } else if (user.role === "resident") {
         navigation("Notice Board", residentAnnouncements);
         navigation("Profile", residentProfile);
+        navigation("Rent Bills", residentBills);
         navigation("Complaints", residentComplaints);
         if (currentFoodEnabled) navigation("Menu", residentMenu);
         if (currentFoodEnabled) navigation("Feedback", residentFeedback);
@@ -1016,10 +1249,12 @@ async function dashboard() {
         await commonBoard();
     }
 
+    navigation("Change Password", changePassword);
     document.getElementById("notificationBtn")
         .addEventListener("click", function () {
             const panel = document.getElementById("notificationPanel");
             panel.hidden = !panel.hidden;
+            document.getElementById("notificationBtn").setAttribute("aria-expanded", String(!panel.hidden));
         });
 
     await loadNotifications();
@@ -1028,10 +1263,9 @@ async function dashboard() {
     setInterval(function () {
         run(async function () {
             await loadNotifications();
-            if (role === "resident") {
-                const profile = await api("/api/resident/profile");
-                const enabled = profile.pg?.food_type === "mandatory" || (profile.pg?.food_type === "optional" && profile.food_opted);
-                if (Boolean(enabled) !== currentFoodEnabled) location.reload();
+            if (role === "resident" || role === "warden") {
+                const me = await api("/api/auth/me");
+                if (me.status === "inactive" || Boolean(me.food_enabled) !== currentFoodEnabled || Number(me.food_charge) !== currentFoodCharge) location.reload();
             }
         });
     }, 5000);
@@ -1047,10 +1281,7 @@ if (content) {
     });
 }
 
-async function enableNotification() {
-    const permission = await Notification.requestPermission();
-
-    if (permission === "granted") {
-        console.log("Notification enabled");
-    }
+function base64Key(key) {
+    const base64 = (key + "=".repeat((4 - key.length % 4) % 4)).replace(/-/g, "+").replace(/_/g, "/");
+    return Uint8Array.from(atob(base64), character => character.charCodeAt(0));
 }

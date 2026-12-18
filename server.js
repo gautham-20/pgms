@@ -9,6 +9,11 @@ const sequelize = require("./config/db");
 const { User } = require("./models");
 
 const app = express();
+if (process.env.TRUST_PROXY_HOPS) {
+    const hops = Number(process.env.TRUST_PROXY_HOPS);
+    if (!Number.isInteger(hops) || hops < 0) throw new Error("Invalid TRUST_PROXY_HOPS");
+    app.set("trust proxy", hops);
+}
 
 // Middleware
 app.use(helmet());
@@ -16,7 +21,7 @@ app.use(express.json());
 app.use(express.static("public"));
 
 // Limit authentication requests
-app.use("/api/auth", rateLimit({
+app.use(["/api/auth/login", "/api/auth/signup"], rateLimit({
     windowMs: 60 * 1000,
     max: 60,
     message: { message: "Too many requests. Try again later." }
@@ -30,6 +35,7 @@ app.use("/api/resident", require("./routes/resident"));
 app.use("/api/common", require("./routes/common"));
 app.use("/api/food", require("./routes/food"));
 app.use("/api/notifications", require("./routes/notifications"));
+app.use("/api/rent", require("./routes/rent"));
 
 app.get("/api/health", function (req, res) {
     res.json({ message: "PGMS is running" });
@@ -59,6 +65,7 @@ app.use(function (error, req, res, next) {
         });
     }
 
+    if (error.type === "entity.parse.failed") return res.status(400).json({ message: "Invalid JSON" });
     if (error.status === 409) return res.status(409).json({ message: error.message });
 
     res.status(500).json({
@@ -75,7 +82,7 @@ async function createOwner() {
     if (!owner) {
         await User.create({
             name: process.env.OWNER_NAME,
-            email: process.env.OWNER_EMAIL,
+            email: process.env.OWNER_EMAIL.trim().toLowerCase(),
             password: await bcrypt.hash(
                 process.env.OWNER_PASSWORD, 10
             ),
@@ -88,8 +95,11 @@ async function createOwner() {
 // Start server
 async function start() {
     try {
+        if (!process.env.DATABASE_URL || !process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+            throw new Error("Set DATABASE_URL and a JWT_SECRET of at least 32 characters");
+        }
         await sequelize.authenticate();
-        console.log("Local PostgreSQL connected successfully");
+        console.log("PostgreSQL connected successfully");
 
         await sequelize.sync();
         await require("./services/migrate")();
@@ -98,11 +108,11 @@ async function start() {
         await createOwner();
         console.log("Owner account ready");
 
-        require("./services/jobs").startJobs();
+        if (process.env.DISABLE_INTERNAL_JOBS !== "true") require("./services/jobs").startJobs();
 
-        app.listen(process.env.PORT, function () {
+        app.listen(process.env.PORT || 3000, function () {
             console.log(
-                "Server running on port " + process.env.PORT
+                "Server running on port " + (process.env.PORT || 3000)
             );
         });
 
