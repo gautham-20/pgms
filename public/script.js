@@ -75,7 +75,7 @@ function formatIST(value) {
 
 const timestampColumns = new Set([
     "createdAt", "updatedAt", "paid_at", "collected_at", "verified_at",
-    "rejected_at", "status_changed_at"
+    "rejected_at", "reviewed_at", "status_changed_at"
 ]);
 
 // Create button
@@ -269,7 +269,7 @@ function createTable(rows, columns, actions) {
     const header = element("tr");
 
     columns.forEach(function (column) {
-        header.appendChild(element("th", column));
+        header.appendChild(element("th", typeof column === "string" ? column : column.label));
     });
 
     if (actions) {
@@ -286,9 +286,19 @@ function createTable(rows, columns, actions) {
         const row = element("tr");
 
         columns.forEach(function (column) {
-            row.appendChild(
-                element("td", timestampColumns.has(column) ? formatIST(record[column]) : record[column] ?? "-")
-            );
+            const key = typeof column === "string" ? column : column.key;
+            const value = record[key];
+            const cell = element("td", timestampColumns.has(key) ? formatIST(value) : value ?? "-");
+            if (typeof column !== "string" && column.money) cell.textContent = money(value);
+            if (typeof column !== "string" && column.badge) {
+                cell.textContent = "";
+                const badge = element("span", value ?? "-");
+                const status = String(value || "").toLowerCase();
+                badge.className = "badge " + (["verified", "paid (older record)", "available", "eating", "submitted"].includes(status) ? "report-good" :
+                    ["rejected", "full", "over capacity", "skipping", "disputed"].includes(status) ? "report-bad" : "report-neutral");
+                cell.appendChild(badge);
+            }
+            row.appendChild(cell);
         });
 
         if (actions) {
@@ -305,7 +315,10 @@ function createTable(rows, columns, actions) {
     });
 
     }
-    content.appendChild(table);
+    const wrapper = element("div");
+    wrapper.className = "table-scroll";
+    wrapper.appendChild(table);
+    content.appendChild(wrapper);
     renderRows();
     if (rows.length > pageSize) {
         const controls = element("div");
@@ -506,12 +519,51 @@ async function ownerRooms(pgId) {
     });
 }
 
+// Reusable report display helpers; existing input values stay unchanged for API requests.
+function money(value) {
+    if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) return "-";
+    return Number(value).toLocaleString("en-IN", { style: "currency", currency: "INR" });
+}
+
+function column(key, label, options = {}) {
+    return { key, label, ...options };
+}
+
+function summaryCards(items) {
+    const grid = element("div");
+    grid.className = "report-summary";
+    for (const [label, value] of items) {
+        const card = element("div");
+        card.append(element("span", label), element("strong", value));
+        grid.appendChild(card);
+    }
+    content.appendChild(grid);
+}
+
+function rentSummary(bills) {
+    const total = bills.reduce((sum, bill) => sum + Number(bill.total), 0);
+    const verified = bills.filter(bill => ["verified", "paid (older record)", "paid"].includes(bill.status)).reduce((sum, bill) => sum + Number(bill.total), 0);
+    summaryCards([["Total billed (all listed months)", money(total)], ["Settled", money(verified)], ["Not yet settled", money(total - verified)]]);
+}
+
+function rentColumns(showResident = true) {
+    return [
+        column("month", "Month"), column("due_date", "Due date"),
+        ...(showResident ? [column("resident", "Resident")] : []),
+        column("room_rent", "Room rent", { money: true }),
+        column("food_charge", "Food charge", { money: true }),
+        column("total", "Total", { money: true }),
+        column("status", "Status", { badge: true }), column("paid_at", "Paid at")
+    ];
+}
+
 async function ownerBills(pgId) {
     page("Rent Bills");
     content.appendChild(button("Generate This Month's Bills", () => save("/api/rent/pgs/" + pgId + "/generate", "POST", {}, () => ownerBills(pgId))));
     const bills = await api("/api/rent/pgs/" + pgId);
     bills.forEach(decorateBill);
-    createTable(bills, ["month", "due_date", "resident", "room_rent", "food_charge", "total", "status", "collector", "method", "reference", "collected_at", "paid_at"], bill => {
+    rentSummary(bills);
+    createTable(bills, rentColumns(), bill => {
         if (["pending", "disputed"].includes(bill.status)) return [button("Record Collection", () => collectionForm(bill, () => ownerBills(pgId)))];
         if (bill.status === "collected") return [
             button("Verify", () => reviewCollection(bill, "verified", () => ownerBills(pgId))),
@@ -535,19 +587,21 @@ function decorateBill(bill) {
 }
 
 function showCollectionHistory(bills) {
-    bills.forEach(bill => {
-        const attempts = (bill.collections || []).slice().sort((a, b) => new Date(b.collected_at) - new Date(a.collected_at));
-        if (!attempts.length) return;
-        content.appendChild(element("h3", "Collection history: " + bill.resident + " / " + bill.month));
-        attempts.forEach(item => content.appendChild(element("p",
-            formatIST(item.collected_at) + " · Rs. " + item.amount + " · " + item.method
-            + " · " + (item.reference || "No reference") + " · " + item.status
-            + " · Collected by " + (item.collector?.name || "Unknown")
-            + (item.verified_at ? " · Verified " + formatIST(item.verified_at) : "")
-            + (item.rejected_at ? " · Rejected " + formatIST(item.rejected_at) : "")
-            + (item.rejection_reason ? " · Reason: " + item.rejection_reason : "")
-        )));
-    });
+    content.appendChild(element("h3", "Collection History"));
+    const rows = bills.flatMap(bill => (bill.collections || []).map(item => ({
+        resident: bill.resident, month: bill.month, amount: item.amount,
+        collector: item.collector?.name || "-", method: item.method,
+        reference: item.reference, collected_at: item.collected_at,
+        reviewed_at: item.verified_at || item.rejected_at,
+        reviewer: item.verifier?.name || "-", status: item.status,
+        rejection_reason: item.rejection_reason
+    }))).sort((a, b) => new Date(b.collected_at) - new Date(a.collected_at));
+    createTable(rows, [
+        column("resident", "Resident"), column("month", "Month"), column("amount", "Amount", { money: true }),
+        column("collector", "Collector"), column("method", "Method"), column("reference", "Reference"),
+        column("collected_at", "Collected at"), column("reviewed_at", "Reviewed at"),
+        column("reviewer", "Reviewed by"), column("status", "Status", { badge: true }), column("rejection_reason", "Rejection reason")
+    ]);
 }
 
 function collectionForm(bill, refresh) {
@@ -579,7 +633,8 @@ async function wardenBills() {
     page("Rent Collections");
     const bills = await api("/api/rent/assigned");
     bills.forEach(decorateBill);
-    createTable(bills, ["month", "resident", "total", "status", "collector", "method", "reference", "collected_at"], bill =>
+    rentSummary(bills);
+    createTable(bills, rentColumns(), bill =>
         ["pending", "disputed"].includes(bill.status) ? [button("Record Collection", () => collectionForm(bill, wardenBills))] : []);
     showCollectionHistory(bills);
 }
@@ -725,25 +780,24 @@ async function wardenResidents() {
 }
 
 // View room occupancy
-async function wardenRooms() {
+async function roomAvailability() {
     page("Room Availability");
-
-    const rooms = await api("/api/warden/rooms");
-    const residents = await api("/api/warden/residents");
-
-    rooms.forEach(function (room) {
-        room.occupied = residents.filter(function (resident) {
-            return resident.room_id === room.id
-                && resident.status === "approved";
-        }).length;
-
-        room.available = room.capacity - room.occupied;
-    });
-
-    createTable(rooms, [
-        "room_number", "capacity", "occupied",
-        "available", "rent"
-    ]);
+    const groups = await api(role === "owner" ? "/api/owner/availability" : "/api/warden/availability");
+    content.appendChild(element("p", "Monthly room rent per resident, excluding food charges."));
+    content.appendChild(button("Refresh Availability", roomAvailability));
+    if (!groups.length) content.appendChild(element("p", "No PGs found"));
+    for (const pg of groups) {
+        content.appendChild(element("h3", pg.name));
+        const total = pg.rooms.reduce((sum, room) => sum + room.capacity, 0);
+        const occupied = pg.rooms.reduce((sum, room) => sum + room.occupied, 0);
+        const available = pg.rooms.reduce((sum, room) => sum + room.available, 0);
+        summaryCards([["Total beds", total], ["Occupied", occupied], ["Vacant", available]]);
+        createTable(pg.rooms, [
+            column("room_number", "Room No."), column("capacity", "Sharing capacity"),
+            column("occupied", "Occupied"), column("available", "Vacancy"),
+            column("rent", "Rent / resident / month", { money: true }), column("status", "Status", { badge: true })
+        ]);
+    }
 }
 
 // Manage complaints
@@ -925,7 +979,8 @@ async function residentBills() {
     page("My Rent Bills");
     const bills = await api("/api/rent/mine");
     bills.forEach(decorateBill);
-    createTable(bills, ["month", "due_date", "room_rent", "food_charge", "total", "status", "collector", "method", "reference", "collected_at", "paid_at"]);
+    rentSummary(bills);
+    createTable(bills, rentColumns(false));
     showCollectionHistory(bills);
 }
 
@@ -1052,30 +1107,80 @@ function confirmComplaint(id, fixed, refresh) {
 async function residentFood() {
     page("Food Skipping");
     const data = await api("/api/food/mine");
-    content.appendChild(element("p", "Meal preferences for " + data.date + " (deadline: 9 PM IST today)"));
-    if (data.closed) { content.appendChild(element("p", "Submissions closed")); return; }
+    const notice = data.closed ? "Submissions closed at 9 PM IST." : "Submit before 9 PM IST today.";
+    content.appendChild(element("p", "Meal preferences for " + data.date + ". " + notice));
+    content.appendChild(element("p", data.record ? "Saved preferences are shown below." : "No submission yet. All meals are counted as eating by default."));
     const form = element("form");
+    const table = element("table");
+    const header = element("tr");
+    ["Meal", "Preference"].forEach(label => header.appendChild(element("th", label)));
+    table.appendChild(header);
     const inputs = {};
-    ["breakfast", "lunch", "dinner"].forEach(function (meal) {
-        const label = element("label", "Skip " + meal + " ");
-        const input = element("input");
-        input.type = "checkbox";
-        input.checked = !!data.record?.[meal];
-        inputs[meal] = input;
-        label.appendChild(input);
-        form.appendChild(label);
-    });
-    form.appendChild(button("Save preferences", () => save("/api/food/mine", "POST", {
-        breakfast: inputs.breakfast.checked, lunch: inputs.lunch.checked, dinner: inputs.dinner.checked
+    for (const meal of ["breakfast", "lunch", "dinner"]) {
+        const row = element("tr");
+        row.appendChild(element("td", meal.charAt(0).toUpperCase() + meal.slice(1)));
+        const cell = element("td");
+        const select = element("select");
+        select.setAttribute("aria-label", meal + " preference");
+        for (const [value, label] of [["false", "Eating"], ["true", "Skipping"]]) {
+            const option = element("option", label);
+            option.value = value;
+            select.appendChild(option);
+        }
+        select.value = String(!!data.record?.[meal]);
+        select.disabled = data.closed;
+        inputs[meal] = select;
+        cell.appendChild(select);
+        row.appendChild(cell);
+        table.appendChild(row);
+    }
+    form.appendChild(table);
+    if (!data.closed) form.appendChild(button("Save preferences", () => save("/api/food/mine", "POST", {
+        breakfast: inputs.breakfast.value === "true", lunch: inputs.lunch.value === "true", dinner: inputs.dinner.value === "true"
     }, residentFood)));
+    form.addEventListener("submit", event => event.preventDefault());
     content.appendChild(form);
 }
 
 async function wardenFood() {
     page("Food Skipping Summary");
-    content.appendChild(element("p", "Expected meals: residents without a submission are counted as attending."));
+    content.appendChild(element("p", "Residents without a submission are counted as eating. Meal requirements use currently approved, food-enabled residents."));
     const rows = await api("/api/food/summary");
-    createTable(rows, ["date", "residents", "submitted", "breakfast", "lunch", "dinner"]);
+    content.appendChild(button("Refresh Summary", wardenFood));
+    // Both dates remain accessible through one selector.
+    const label = element("label", "Meal planning date");
+    const select = element("select");
+    select.className = "report-select";
+    label.appendChild(select);
+    content.appendChild(label);
+    rows.forEach((row, i) => {
+        const option = element("option", (i === 0 ? "Today — " : "Tomorrow — ") + row.date);
+        option.value = String(i);
+        select.appendChild(option);
+    });
+    select.value = String(rows.length > 1 ? 1 : 0);
+    const results = element("div");
+    content.appendChild(results);
+    function showDate() {
+        while (content.lastChild !== results) content.lastChild.remove();
+        const row = rows[Number(select.value)];
+        if (!row) return;
+        content.appendChild(element("h3", "Meal Requirements — " + row.date));
+        content.appendChild(element("p", row.closed ? "Submissions closed" : "Submissions close at 9 PM IST today"));
+        summaryCards([["Food-enabled residents", row.residents], ["Submitted", row.submitted], ["Not submitted", row.residents - row.submitted]]);
+        createTable(["breakfast", "lunch", "dinner"].map(meal => ({
+            meal: meal.charAt(0).toUpperCase() + meal.slice(1),
+            total: row.residents, skipping: row.residents - row[meal], required: row[meal]
+        })), [column("meal", "Meal"), column("total", "Total residents"), column("skipping", "Skipping"), column("required", "Meals required")]);
+        content.appendChild(element("h3", "Resident-wise Meal Preferences"));
+        createTable(row.details.map(person => ({ ...person, submission: person.submitted ? "Submitted" : "Not submitted" })), [
+            column("name", "Resident"), column("room_number", "Room No."),
+            column("breakfast", "Breakfast", { badge: true }), column("lunch", "Lunch", { badge: true }),
+            column("dinner", "Dinner", { badge: true }), column("submission", "Submission", { badge: true })
+        ]);
+    }
+    select.addEventListener("change", showDate);
+    showDate();
 }
 
 const seenNotifications = new Set();
@@ -1218,6 +1323,7 @@ async function dashboard() {
 
     if (user.role === "owner") {
         navigation("Manage PGs", ownerPGs);
+        navigation("Room Availability", roomAvailability);
 
         await commonBoard();
 
@@ -1225,7 +1331,7 @@ async function dashboard() {
         navigation("Announcements", wardenAnnouncement);
         navigation("Rent Collections", wardenBills);
         navigation("Residents", wardenResidents);
-        navigation("Rooms", wardenRooms);
+        navigation("Room Availability", roomAvailability);
         navigation("Complaints", wardenComplaints);
         if (currentFoodEnabled) navigation("Menu", wardenMenu);
         if (currentFoodEnabled) navigation("Feedback", wardenFeedback);

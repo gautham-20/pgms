@@ -37,9 +37,9 @@ router.post("/pgs/:id/generate", auth("owner"), async (req, res) => {
         const pg = await PG.findOne({ where: { id: req.params.id, owner_id: req.user.id }, transaction, lock: transaction.LOCK.UPDATE });
         if (!pg) return { code: 404, message: "PG not found" };
         const residents = await User.findAll({ where: { pg_id: pg.id, role: "resident", status: "approved" }, include: [Room], transaction });
-        let created = 0;
+        let created = 0, existing = 0, skipped = 0;
         for (const resident of residents) {
-            if (!resident.room || resident.room.pg_id !== pg.id || resident.room.rent == null) continue;
+            if (!resident.room || resident.room.pg_id !== pg.id || resident.room.rent == null) { skipped++; continue; }
             const food_charge = pg.food_type === "mandatory" || (pg.food_type === "optional" && resident.food_opted) ? Number(pg.food_charge) : 0;
             const { prorate, dueDate } = require("../services/billing");
             const room_rent = prorate(Number(resident.room.rent), month, resident.joined_on);
@@ -52,9 +52,15 @@ router.post("/pgs/:id/generate", auth("owner"), async (req, res) => {
             if (isNew) {
                 created++;
                 await Notification.create({ user_id: resident.id, message: "Rent bill for " + month + ": Rs. " + bill.total }, { transaction });
-            }
+            } else existing++;
         }
-        return { code: 200, message: created + " rent bills created for " + month };
+        let message = created ? created + " rent bill(s) created for " + month :
+            existing && !skipped ? "All eligible residents already have rent bills for " + month :
+            "No new rent bills created for " + month;
+        if (existing && (created || skipped)) message += ". " + existing + " already existed";
+        if (skipped) message += ". " + skipped + " resident(s) skipped due to missing room or rent";
+        if (!residents.length) message += ". No approved residents";
+        return { code: 200, message };
     });
     res.status(result.code).json({ message: result.message });
 });

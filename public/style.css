@@ -368,3 +368,17 @@ th {
 
 /* Author display rules must not override the HTML hidden attribute. */
 [hidden] { display: none !important; }
+
+/* Compact reporting screens */
+.table-scroll { overflow-x: auto; margin-bottom: 20px; }
+.table-scroll th { white-space: nowrap; }
+.table-scroll td { overflow-wrap: anywhere; }
+.report-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 14px 0 18px; }
+.report-summary > div { border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: #f8fafc; }
+.report-summary span { display: block; color: var(--muted); font-size: 13px; }
+.report-summary strong { display: block; margin-top: 4px; font-size: 23px; font-variant-numeric: tabular-nums; }
+.badge.report-good { background: #dcfce7; color: var(--success); }
+.badge.report-bad { background: #fee2e2; color: #991b1b; }
+.badge.report-neutral { background: #f1f5f9; color: #475569; }
+.report-select { max-width: 380px; margin-bottom: 12px; }
+button:disabled { opacity: .5; cursor: not-allowed; }

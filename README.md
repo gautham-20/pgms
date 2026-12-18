@@ -275,3 +275,18 @@ Run `npm test` for checks that do not need a database. Run `TEST_DATABASE_URL=<d
 - Tables paginate in the browser (25 per page); server-side pagination for large installations is not implemented.
 - For forgotten passwords, a trusted operator with database access verifies identity and runs `npm run reset-password -- user@example.com`, securely communicates the generated replacement password, then asks the user to change it in the dashboard. Old sessions are invalidated. Automated email recovery is not configured. Avoid running the command in a public or logged terminal.
 - Back up your database before starting the updated server. Startup adds new fields and allocation records without deleting existing data. If case-insensitive email duplicates already exist, resolve them before retrying migration.
+
+## Reporting improvements
+
+- **Rent Bills**: clean bill table with billed, settled and not-yet-settled totals across the displayed months. A separate Collection History table retains each successful, pending or rejected attempt, including resident, month, amount, payment method, reference, collector, reviewer, IST timestamps and rejection reason. Existing collect/verify/reject actions remain available to authorized users.
+- **Room Availability**: dedicated owner and warden navigation tab. Owner sees each owned PG; warden sees only the assigned PG. Each room displays capacity, occupancy, vacancy, monthly base rent per resident (excluding food), and status. Counts are recalculated on open or Refresh Availability, using approved residents only.
+- **Food Skipping Summary**: select Today or Tomorrow, view eligible/submitted/not submitted counts, meal-wise skipping and required quantities, and resident-wise preferences with room numbers. Residents who have not submitted are counted as eating; their details explicitly say Not submitted. This is a current-roster estimate, not a historical attendance log.
+- **Resident Food Skipping**: clear Eating/Skipping selection table, read-only saved preferences after the 9 PM IST deadline.
+- No new database columns or tables are needed for these reporting changes. Existing application schema migrations are unchanged.
+
+New read-only endpoints:
+- `GET /api/owner/availability` (owner's PGs)
+- `GET /api/warden/availability` (assigned PG)
+- `GET /api/food/summary` retains its existing aggregate fields and adds resident-wise details and a closed flag.
+
+Run the isolated reporting tests with `node --test test/reports.test.js`. Run the full suite against a disposable database using the existing TEST_DATABASE_URL setup; do not point integration tests at production.

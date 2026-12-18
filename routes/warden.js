@@ -46,6 +46,13 @@ router.patch("/residents/:id/food", async function (req, res) {
     res.json({ message: "Food preference updated" });
 });
 
+// Room availability for the assigned PG only.
+router.get("/availability", async (req, res) => {
+    const pg = await PG.findByPk(req.user.pg_id);
+    if (!pg) return res.status(404).json({ message: "Assigned PG not found" });
+    res.json(await require("../services/availability")([pg]));
+});
+
 // View rooms
 router.get("/rooms", async function (req, res) {
     const rooms = await Room.findAll({

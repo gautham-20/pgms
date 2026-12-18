@@ -47,6 +47,12 @@ router.get("/pgs", async function (req, res) {
     res.json(pgs);
 });
 
+// Room availability across this owner's PGs only.
+router.get("/availability", async (req, res) => {
+    const pgs = await PG.findAll({ where: { owner_id: req.user.id }, order: [["name", "ASC"], ["id", "ASC"]] });
+    res.json(await require("../services/availability")(pgs));
+});
+
 // Edit owned PG. Food plans cannot change while residents are active.
 router.patch("/pgs/:id", async function (req, res) {
     const { name, address, food_type, food_charge } = req.body;

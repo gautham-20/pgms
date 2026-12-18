@@ -34,13 +34,14 @@ test("PG rules under concurrent API requests (requires a disposable TEST_DATABAS
     const express = require("express");
     const jwt = require("jsonwebtoken");
     const sequelize = require("../config/db");
-    const { PG, User, Room, Feedback, RentBill, RentCollection } = require("../models");
+    const { PG, User, Room, Feedback, RentBill, RentCollection, FoodSkipping } = require("../models");
     const unique = crypto.randomUUID();
     const app = express();
     app.use(express.json());
     app.use("/api/owner", require("../routes/owner"));
     app.use("/api/warden", require("../routes/warden"));
     app.use("/api/rent", require("../routes/rent"));
+    app.use("/api/food", require("../routes/food"));
     app.use((err, req, res, next) => res.status(err.name === "SequelizeUniqueConstraintError" ? 409 : 500).json({ message: err.message }));
     let server;
     try {
@@ -74,6 +75,26 @@ test("PG rules under concurrent API requests (requires a disposable TEST_DATABAS
             method, headers: { "Content-Type": "application/json", Authorization: "Bearer " + jwt.sign({ id: actor.id }, process.env.JWT_SECRET) },
             ...(data ? { body: JSON.stringify(data) } : {})
         });
+        const ownerAvailability = await rentRequest("/api/owner/availability", owner, "GET");
+        assert.equal(ownerAvailability.status, 200);
+        const ownedGroups = await ownerAvailability.json();
+        assert.equal(ownedGroups.find(group => group.id === pg.id).rooms[0].available, 0);
+        assert.ok(ownedGroups.some(group => group.id === pg2.id));
+        const wardenAvailability = await rentRequest("/api/warden/availability", warden, "GET");
+        const assignedGroups = await wardenAvailability.json();
+        assert.deepEqual(assignedGroups.map(group => group.id), [pg.id]);
+        assert.equal((await rentRequest("/api/owner/availability", warden, "GET")).status, 403);
+        assert.equal((await rentRequest("/api/warden/availability", resident, "GET")).status, 403);
+        await resident.update({ food_opted: true });
+        await FoodSkipping.create({ pg_id: pg.id, user_id: resident.id, date: schedule().tomorrow, breakfast: true, lunch: false, dinner: false });
+        const summary = await rentRequest("/api/food/summary", warden, "GET");
+        assert.equal(summary.status, 200);
+        const tomorrowMeals = (await summary.json())[1];
+        assert.equal(tomorrowMeals.residents, 1);
+        assert.equal(tomorrowMeals.breakfast, 0);
+        assert.equal(tomorrowMeals.lunch, 1);
+        assert.equal(tomorrowMeals.details[0].room_number, "101");
+        assert.equal(tomorrowMeals.details[0].breakfast, "Skipping");
         const generated = await rentRequest("/api/rent/pgs/" + pg.id + "/generate", owner, "POST", {});
         assert.equal(generated.status, 200);
         const bill = await RentBill.findOne({ where: { user_id: resident.id, pg_id: pg.id } });
