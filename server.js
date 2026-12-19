@@ -16,8 +16,13 @@ if (process.env.TRUST_PROXY_HOPS) {
 }
 
 // Middleware
-app.use(helmet());
-app.use(express.json());
+app.use(helmet({ contentSecurityPolicy: { directives: { imgSrc: ["'self'", "data:", "blob:"] } } }));
+// Only the authenticated complaint submission route accepts a larger JSON photo.
+const json = express.json();
+app.use((req, res, next) => {
+    if (req.method === "POST" && /^\/api\/resident\/complaints\/?$/i.test(req.path)) return next();
+    json(req, res, next);
+});
 app.use(express.static("public"));
 
 // Limit authentication requests
@@ -66,7 +71,8 @@ app.use(function (error, req, res, next) {
     }
 
     if (error.type === "entity.parse.failed") return res.status(400).json({ message: "Invalid JSON" });
-    if (error.status === 409) return res.status(409).json({ message: error.message });
+    if (error.type === "entity.too.large") return res.status(413).json({ message: "Photo or request is too large" });
+    if ([400, 404, 409, 502, 503].includes(error.status)) return res.status(error.status).json({ message: error.message });
 
     res.status(500).json({
         message: "Internal server error"

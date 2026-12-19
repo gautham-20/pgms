@@ -382,3 +382,44 @@ th {
 .badge.report-neutral { background: #f1f5f9; color: #475569; }
 .report-select { max-width: 380px; margin-bottom: 12px; }
 button:disabled { opacity: .5; cursor: not-allowed; }
+
+/* Complaint additions retain the existing theme and mobile navigation. */
+.complaint-hint { font-size: 13px; color: var(--muted); margin: 0; }
+.issue-category { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.complaint-visibility.public { color: var(--primary-dark); background: #dbeafe; }
+.complaint-visibility.private { color: #6b21a8; background: #f3e8ff; }
+.complaint-photo { display: block; max-width: min(100%, 320px); max-height: 260px; width: auto; height: auto; margin-top: 8px; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); }
+textarea { resize: vertical; }
+.board { grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
+.issue-card { min-width: 0; overflow-wrap: anywhere; }
+
+/* Desktop/laptop sidebar. Mobile and tablet keep the original top tabs. */
+@media (min-width: 1024px) {
+  .dashboard-layout {
+    display: grid;
+    min-height: 100vh;
+    grid-template-columns: 238px minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    grid-template-areas: "header header" "nav main";
+  }
+  .dashboard-layout > header { grid-area: header; }
+  .dashboard-layout > nav {
+    grid-area: nav;
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: calc(100vh - 75px);
+    min-height: 0;
+    overflow-y: auto;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    padding: 18px 14px;
+    border-right: 1px solid var(--border);
+    border-bottom: 0;
+  }
+  .dashboard-layout > nav button { text-align: left; width: 100%; }
+  .dashboard-layout > nav button[aria-current="page"] {
+    background: #eff6ff; color: var(--primary); border-color: #bfdbfe;
+  }
+  .dashboard-layout > main { grid-area: main; width: 100%; min-width: 0; }
+}

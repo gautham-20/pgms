@@ -19,7 +19,7 @@ PGMS addresses these problems through centralized complaint tracking, dual-confi
 
 - Role-based authentication and authorization for owners, wardens and residents.
 - Multiple PG management, room capacity, allocation and rent management.
-- Common complaint dashboard with thumbs-up support for shared issues.
+- Public and private complaints, predefined issue categories, optional photos and shared support for public issues.
 - Dual-confirmation complaint resolution and automatic escalation to the owner.
 - Daily food menus, weekly food feedback and meal skipping.
 - Dynamic rent display, owner-generated monthly bills and warden-recorded collections verified by the owner.
@@ -81,7 +81,17 @@ Reported -> In Progress -> Awaiting Confirmation -> Fixed
                 +---- Not Fixed -----+
 ```
 
-The warden marks the repair as complete, but only the original reporter can confirm final resolution. If the resident selects Not Fixed, the complaint returns to In Progress. Other residents in the same PG can support an open complaint without creating duplicate reports.
+The warden marks the repair as complete, but only the original reporter can confirm final resolution. If the resident selects Not Fixed, the complaint returns to In Progress. Other residents in the same PG can support an open public complaint without creating duplicate reports.
+
+#### Complaint visibility and photo evidence
+
+Residents select **Public** or **Private** when submitting a complaint. Public complaints appear on the common board for approved members of the same PG and its management. A private complaint is visible to its original reporter in My Complaints, the assigned warden and the owner of that PG. Residents cannot join private complaints, including by calling the like API directly. Owners cannot see other owners' PGs.
+
+Public complaints provide Wi-Fi, water supply, electricity, bathroom/plumbing, cleaning/hygiene, food/dining, pest control, common area maintenance, laundry, security/safety, noise and Other categories. The category can prefill the editable complaint title. Other lets residents enter their own title and multiline description. Private complaints have a free-text title and description. Both modes support one optional JPG, PNG or WebP photo up to 5 MB.
+
+Photos are uploaded server-side to Cloudinary as authenticated assets. The app stores the asset ID and format in PostgreSQL, not image bytes or a public URL. The browser loads photo bytes through the JWT-protected PGMS endpoint, which checks the complaint's PG and visibility before fetching the image. See [Cloudinary access control](https://cloudinary.com/documentation/control_access_to_media) and [request signing](https://cloudinary.com/documentation/authentication_signatures). Never place the API secret in frontend JavaScript. No unsigned upload preset is needed.
+
+Existing complaints stay public (their original behavior); the startup migration adds the new columns without dropping complaint records. The existing dual-confirmation and escalation workflow applies to both visibility types. The desktop dashboard uses a left sidebar from 1024px; smaller screens retain the original top navigation.
 
 | Unchanged status | Escalation threshold |
 | --- | --- |
@@ -193,9 +203,15 @@ DB_SSL=false
 # For a provider requiring TLS: DB_SSL=true
 # Optional provider CA file: DB_CA_FILE=/absolute/path/to/provider-ca.crt
 # Optional browser push keys: VAPID_EMAIL, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY
+# Optional Cloudinary complaint photos:
+CLOUDINARY_CLOUD_NAME=
+CLOUDINARY_API_KEY=
+CLOUDINARY_API_SECRET=
 ```
 
 Never commit `.env` or actual credentials. For a hosted PostgreSQL service requiring TLS, set `DB_SSL=true`. A provider CA may be supplied with `DB_CA_FILE`; certificate verification remains enabled. Configure all three VAPID variables to offer browser alerts. Generate a pair with `npx web-push generate-vapid-keys` and keep the private key secret. The public key may be served to the browser.
+
+For complaint photos, create a Cloudinary account and copy its cloud name, API key and API secret from the product environment's dashboard into the three corresponding server environment variables. For Render, add them in Environment settings and redeploy. Without these values, text-only complaints work normally; attaching a photo returns a configuration error. The server uses native Node.js fetch (Node.js 22+ recommended), so no additional npm dependency is required. Check Cloudinary storage/bandwidth limits. If an upload or cloud deletion is interrupted, an orphaned authenticated asset may remain; it can be removed through Cloudinary's Media Library.
 
 ```bash
 npm start
@@ -218,7 +234,10 @@ Open http://localhost:3000 (or the port configured in `.env`). On startup the ap
 | PATCH | `/api/owner/wardens/:id` | Manage warden approval |
 | PATCH | `/api/warden/residents/:id` | Manage resident approval/allocation |
 | POST | `/api/resident/complaints` | Raise complaint |
-| GET | `/api/common/complaints` | View shared complaints |
+| GET | `/api/resident/complaint-categories` | List predefined categories |
+| GET | `/api/resident/complaints` | View own public and private reports |
+| GET | `/api/common/complaints` | View permitted complaints |
+| GET | `/api/common/complaints/:id/image` | View authorized photo |
 | POST | `/api/common/complaints/:id/like` | Support complaint |
 | PATCH | `/api/warden/complaints/:id` | Update complaint status |
 | PATCH | `/api/resident/complaints/:id/confirm` | Confirm repair |
@@ -245,7 +264,9 @@ Push the project to GitHub and configure a Render Node.js web service with build
 
 - Verify owner, warden and resident login and approval workflows.
 - Check PG isolation, simultaneous room and warden approvals, and rent billing.
-- Test complaint creation, shared support, both confirmation outcomes and escalation.
+- Test public and private complaint creation, custom Other title, multiline description, photo attachment and viewing, shared support, both confirmation outcomes and escalation.
+- Sign in as a second resident and as staff in a different PG to verify that private text and photo endpoints cannot be accessed.
+- On a phone and desktop, verify top navigation versus left sidebar. Test live Cloudinary upload with your own credentials before deployment.
 - Test signup for every role and food plan, including switching selections.
 - Verify meal skipping, reminders and expected meal counts.
 - Confirm past vacating dates cannot be selected or submitted.

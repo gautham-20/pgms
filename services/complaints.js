@@ -11,7 +11,7 @@ async function transition(complaint, status, reopened = false, closureReason = n
             throw error;
         }
         await current.update({ status, ...(closureReason ? { closure_reason: closureReason } : {}), status_changed_at: new Date(), escalated: false }, { transaction });
-        const likes = await ComplaintLike.findAll({ where: { complaint_id: current.id }, transaction });
+        const likes = current.visibility === "private" ? [] : await ComplaintLike.findAll({ where: { complaint_id: current.id }, transaction });
         const wardens = await User.findAll({ where: { pg_id: current.pg_id, role: "warden", status: "approved" }, transaction });
         const pg = await PG.findByPk(current.pg_id, { transaction });
         const ids = new Set([current.user_id, ...likes.map(l => l.user_id), ...wardens.map(w => w.id), pg?.owner_id].filter(Boolean));

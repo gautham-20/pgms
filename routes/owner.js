@@ -208,6 +208,7 @@ router.patch("/complaints/:id/close", async (req, res) => {
 });
 // Monitor complaints and feedback
 router.get("/monitor/:pg_id", async function (req, res) {
+    res.set("Cache-Control", "private, no-store");
 
     const pg = await findPG(
         req.params.pg_id,

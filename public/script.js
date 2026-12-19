@@ -298,6 +298,11 @@ function createTable(rows, columns, actions) {
                     ["rejected", "full", "over capacity", "skipping", "disputed"].includes(status) ? "report-bad" : "report-neutral");
                 cell.appendChild(badge);
             }
+            if (typeof column !== "string" && column.photo) {
+                cell.textContent = "";
+                if (record.image_public_id || record.has_image) cell.appendChild(complaintPhoto(record));
+                else cell.textContent = "-";
+            }
             row.appendChild(cell);
         });
 
@@ -355,10 +360,64 @@ function options(values) {
     });
 }
 
+// Load complaint images through the authenticated PGMS endpoint, not a public URL.
+function complaintPhoto(complaint) {
+    const wrapper = element("div");
+    const image = element("img");
+    image.className = "complaint-photo";
+    image.alt = "Complaint photo: " + complaint.title;
+    image.hidden = true;
+    const toggle = button("View photo", async () => {
+        if (!image.hidden) {
+            image.hidden = true;
+            image.removeAttribute("src");
+            toggle.textContent = "View photo";
+            return;
+        }
+        toggle.disabled = true;
+        try {
+            const response = await fetch("/api/common/complaints/" + complaint.id + "/image", {
+                headers: { Authorization: "Bearer " + token }, cache: "no-store"
+            });
+            if (!response.ok) {
+                const result = await response.json().catch(() => ({}));
+                throw new Error(result.message || "Could not load photo");
+            }
+            const blob = await response.blob();
+            if (!wrapper.isConnected) return;
+            const url = URL.createObjectURL(blob);
+            image.onload = image.onerror = () => URL.revokeObjectURL(url);
+            image.src = url;
+            image.hidden = false;
+            toggle.textContent = "Hide photo";
+        } finally { toggle.disabled = false; }
+    });
+    wrapper.append(toggle, image);
+    return wrapper;
+}
+
+function complaintColumns() {
+    return [
+        { key: "title", label: "Title" },
+        { key: "image_public_id", label: "Photo", photo: true },
+        { key: "visibility", label: "Visibility", badge: true },
+        { key: "category", label: "Category" },
+        { key: "description", label: "Description" },
+        { key: "status", label: "Status" }
+    ];
+}
+
 // Common dashboard: complaints from everyone in the PG, with "I am also facing this" likes
 async function commonBoard() {
     page("Common Dashboard");
-    content.appendChild(element("p", "All complaints raised in your PG are visible here. If you face the same issue, click I am also facing this."));
+    content.appendChild(element("p", role === "resident"
+        ? "Public complaints in your PG. You can join an issue you are also facing. Private complaints are in My Complaints."
+        : "Public and private complaints from the PGs you manage."));
+    if (role === "resident") content.appendChild(button("Register complaint", () => {
+        const tab = [...document.getElementById("navigation").children].find(item => item.textContent === "Complaints");
+        if (tab) tab.click();
+        else return residentComplaints();
+    }));
 
     const complaints = await api("/api/common/complaints");
 
@@ -385,11 +444,18 @@ async function commonBoard() {
         badge.className = "badge " + complaint.status.toLowerCase().replace(" ", "-");
         top.appendChild(badge);
         card.appendChild(top);
+        const visibility = element("span", complaint.visibility === "private" ? "Private" : "Public");
+        visibility.className = "badge complaint-visibility " + complaint.visibility;
+        const info = element("div");
+        info.className = "issue-category";
+        info.append(visibility, element("span", complaint.category || "Other"));
+        card.appendChild(info);
 
         // Description
         const desc = element("p", complaint.description);
         desc.className = "issue-desc";
         card.appendChild(desc);
+        if (complaint.has_image) card.appendChild(complaintPhoto(complaint));
 
         // Author, date and like button
         const meta = element("div");
@@ -400,21 +466,25 @@ async function commonBoard() {
             formatIST(complaint.createdAt)
         ));
 
-        const likeBtn = element(
-            "button",
-            (complaint.liked ? "You are also facing this (" : "I am also facing this (") +
-            complaint.like_count + ")"
-        );
-        likeBtn.type = "button";
-        likeBtn.className = "like-btn" + (complaint.liked ? " liked" : "");
-        likeBtn.addEventListener("click", function () {
-            run(async function () {
-                await api("/api/common/complaints/" + complaint.id + "/like", "POST", {});
-                await commonBoard();
+        if (complaint.visibility === "public") {
+            const likeBtn = element(
+                "button",
+                (complaint.liked ? "You are also facing this (" : "I am also facing this (") +
+                complaint.like_count + ")"
+            );
+            likeBtn.type = "button";
+            likeBtn.className = "like-btn" + (complaint.liked ? " liked" : "");
+            likeBtn.addEventListener("click", function () {
+                run(async function () {
+                    await api("/api/common/complaints/" + complaint.id + "/like", "POST", {});
+                    await commonBoard();
+                });
             });
-        });
-        if (role === "resident" && complaint.author_id !== currentUserId && complaint.status !== "Fixed") meta.appendChild(likeBtn);
-        card.appendChild(element("p", "PG: " + complaint.pg + " | Affected: " + (complaint.like_count + 1) + " (" + [complaint.author, ...complaint.affected].join(", ") + ")"));
+            if (role === "resident" && complaint.author_id !== currentUserId && complaint.status !== "Fixed") meta.appendChild(likeBtn);
+            card.appendChild(element("p", "PG: " + complaint.pg + " | Affected: " + (complaint.like_count + 1) + " (" + [complaint.author, ...complaint.affected].join(", ") + ")"));
+        } else {
+            card.appendChild(element("p", "PG: " + complaint.pg + " | Visible to management and reporter only"));
+        }
         if (complaint.escalated) card.appendChild(element("p", "Escalated to owner"));
         if (role === "resident" && complaint.author_id === currentUserId && complaint.status === "Awaiting Confirmation") {
             card.appendChild(button("Fixed", () => confirmComplaint(complaint.id, true, commonBoard)));
@@ -706,7 +776,7 @@ async function ownerMonitor(pgId) {
 
     content.appendChild(element("h3", "Complaints"));
 
-    createTable(data.complaints, ["title", "description", "status", "closure_reason"], complaint => {
+    createTable(data.complaints, [...complaintColumns(), "closure_reason"], complaint => {
         if (complaint.status !== "Awaiting Confirmation" || complaint.user?.status !== "inactive") return [];
         return [button("Close former resident complaint", () => {
             const reason = prompt("Record why the repair is confirmed:");
@@ -822,9 +892,7 @@ async function wardenComplaints() {
 
     const complaints = await api("/api/warden/complaints");
 
-    createTable(complaints, [
-        "title", "description", "status"
-    ], function (complaint) {
+    createTable(complaints, complaintColumns(), function (complaint) {
 
         function update(status) {
             return save(
@@ -1004,23 +1072,115 @@ async function residentBills() {
 async function residentComplaints() {
     page("My Complaints");
 
-    createForm([
-        { name: "title", label: "Complaint Title" },
-        { name: "description", label: "Description" }
+    const categories = await api("/api/resident/complaint-categories");
+    const form = element("form");
+    function field(labelText, input, name) {
+        const label = element("label", labelText);
+        input.name = name;
+        label.appendChild(input);
+        form.appendChild(label);
+        return label;
+    }
+    function select(values) {
+        const input = element("select");
+        for (const [value, label] of values) {
+            const option = element("option", label);
+            option.value = value;
+            input.appendChild(option);
+        }
+        input.required = true;
+        return input;
+    }
+    const visibility = select([["", "Choose visibility"], ["public", "Public — everyone in my PG"], ["private", "Private — warden and owner only"]]);
+    field("Complaint visibility", visibility, "visibility");
+    const hint = element("p", "Choose who can see your complaint.");
+    hint.className = "complaint-hint";
+    form.appendChild(hint);
+    const category = select([["", "Select an issue"], ...categories.map(value => [value, value])]);
+    const categoryLabel = field("Complaint category", category, "category");
+    categoryLabel.hidden = true;
+    category.disabled = true;
+    const title = element("input");
+    title.required = true;
+    title.maxLength = 150;
+    title.placeholder = "Briefly describe the issue";
+    field("Complaint title", title, "title");
+    const description = element("textarea");
+    description.required = true;
+    description.rows = 5;
+    description.maxLength = 2000;
+    description.placeholder = "Explain your complaint in detail";
+    field("Complaint description", description, "description");
+    const photo = element("input");
+    photo.type = "file";
+    photo.accept = "image/jpeg,image/png,image/webp";
+    field("Attach photo (optional, JPG / PNG / WebP, up to 5 MB)", photo, "photo");
+    const preview = element("img");
+    preview.className = "complaint-photo";
+    preview.alt = "Selected photo preview";
+    preview.hidden = true;
+    form.appendChild(preview);
 
-    ], async function (data) {
-        await save(
-            "/api/resident/complaints",
-            "POST", data, residentComplaints
-        );
+    function readPhoto(file) {
+        return new Promise((resolve, reject) => {
+            if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+                return reject(new Error("Select a JPG, PNG or WebP photo up to 5 MB"));
+            }
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error("Could not read the photo"));
+            reader.readAsDataURL(file);
+        });
+    }
+    photo.addEventListener("change", () => run(async () => {
+        preview.hidden = true;
+        preview.removeAttribute("src");
+        if (!photo.files.length) return;
+        const selected = photo.files[0];
+        try {
+            const data = await readPhoto(selected);
+            if (photo.files[0] !== selected) return;
+            preview.src = data;
+            preview.hidden = false;
+        } catch (error) { photo.value = ""; throw error; }
+    }));
+    let suggestedTitle = "";
+    category.addEventListener("change", () => {
+        if (!title.value || title.value === suggestedTitle) {
+            title.value = category.value === "Other" ? "" : category.value;
+            suggestedTitle = title.value;
+        }
     });
-
+    visibility.addEventListener("change", () => {
+        const isPublic = visibility.value === "public";
+        categoryLabel.hidden = !isPublic;
+        category.disabled = !isPublic;
+        hint.textContent = isPublic ? "All approved residents in your PG and its management can see this." :
+            visibility.value === "private" ? "Only you, your PG warden and owner can see this. Other residents cannot join it." : "Choose who can see your complaint.";
+    });
+    const submit = element("button", "Submit complaint");
+    submit.type = "submit";
+    form.appendChild(submit);
+    form.addEventListener("submit", event => {
+        event.preventDefault();
+        run(async () => {
+            if (submit.disabled) return;
+            submit.disabled = true;
+            try {
+                const data = { visibility: visibility.value, category: visibility.value === "public" ? category.value : "Other",
+                    title: title.value, description: description.value };
+                if (photo.files.length) data.image = await readPhoto(photo.files[0]);
+                await save("/api/resident/complaints", "POST", data, async () => {
+                    if (form.isConnected) await residentComplaints();
+                });
+            } finally { submit.disabled = false; }
+        });
+    });
+    content.appendChild(form);
+    content.appendChild(element("h3", "Complaint history"));
     const complaints = await api("/api/resident/complaints");
 
-    createTable(complaints, [
-        "title", "description", "status"
-
-    ], function (complaint) {
+    createTable(complaints, complaintColumns(), function (complaint) {
 
         if (complaint.status === "Awaiting Confirmation") return [button("Fixed", () => confirmComplaint(complaint.id, true, residentComplaints)), button("Not Fixed", () => confirmComplaint(complaint.id, false, residentComplaints))];
         if (complaint.status === "Reported") {
@@ -1265,8 +1425,14 @@ async function loadNotifications() {
 
 // Dashboard navigation
 function navigation(label, action) {
-    document.getElementById("navigation")
-        .appendChild(button(label, action));
+    const nav = document.getElementById("navigation");
+    const tab = button(label, async () => {
+        for (const item of nav.children) item.removeAttribute("aria-current");
+        tab.setAttribute("aria-current", "page");
+        await action();
+    });
+    if (!nav.children.length) tab.setAttribute("aria-current", "page");
+    nav.appendChild(tab);
 }
 
 function changePassword() {

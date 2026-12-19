@@ -126,6 +126,7 @@ router.patch("/residents/:id", async function (req, res) {
 
 // View complaints
 router.get("/complaints", async function (req, res) {
+    res.set("Cache-Control", "private, no-store");
     const complaints = await Complaint.findAll({
         where: { pg_id: req.user.pg_id }
     });

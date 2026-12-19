@@ -7,6 +7,9 @@ const {
 } = require("../models");
 
 const router = express.Router();
+const sequelize = require("../config/db");
+const { validateComplaint, categories } = require("../services/complaint-policy");
+const images = require("../services/complaint-images");
 
 router.use(auth("resident"));
 
@@ -20,43 +23,41 @@ router.get("/profile", async function (req, res) {
     res.json(user);
 });
 
-// Register complaint
-router.post("/complaints", async function (req, res) {
-    const { title, description } = req.body;
+// Publish the predefined categories from a single source.
+router.get("/complaint-categories", (req, res) => res.json(categories));
 
-    if (!title || !description) {
-        return res.status(400).json({
-            message: "Complaint details required"
+// Register complaint (optional photo, stored as an authenticated Cloudinary asset).
+router.post("/complaints", express.json({ limit: "7mb" }), async function (req, res) {
+    const details = validateComplaint(req.body);
+    if (details.error) return res.status(400).json({ message: details.error });
+    if (!req.user.pg_id) return res.status(403).json({ message: "PG assignment required" });
+    const photo = req.body.image ? await images.upload(req.body.image) : {};
+    let complaint;
+    try {
+        complaint = await sequelize.transaction(async transaction => {
+            const item = await Complaint.create({
+                ...details, ...photo, user_id: req.user.id, pg_id: req.user.pg_id
+            }, { transaction });
+            const warden = await User.findOne({
+                where: { pg_id: req.user.pg_id, role: "warden", status: "approved" }, transaction
+            });
+            const pg = await PG.findByPk(req.user.pg_id, { transaction });
+            const ids = new Set([warden?.id, pg?.owner_id].filter(Boolean));
+            await Notification.bulkCreate([...ids].map(user_id => ({
+                user_id, message: "New " + details.visibility + " complaint: " + details.title
+            })), { transaction });
+            return item;
         });
+    } catch (error) {
+        if (photo.image_public_id) await images.remove(photo.image_public_id).catch(() => console.error("Complaint photo cleanup failed"));
+        throw error;
     }
-
-    const complaint = await Complaint.create({
-        user_id: req.user.id,
-        pg_id: req.user.pg_id,
-        title: title,
-        description: description
-    });
-
-    const warden = await User.findOne({
-        where: {
-            pg_id: req.user.pg_id,
-            role: "warden",
-            status: "approved"
-        }
-    });
-
-    if (warden) {
-        await Notification.create({
-            user_id: warden.id,
-            message: "New complaint: " + title
-        });
-    }
-
     res.status(201).json(complaint);
 });
 
 // View own complaints
 router.get("/complaints", async function (req, res) {
+    res.set("Cache-Control", "private, no-store");
     const complaints = await Complaint.findAll({
         where: { user_id: req.user.id }
     });
@@ -66,19 +67,19 @@ router.get("/complaints", async function (req, res) {
 
 // Delete own reported complaint
 router.delete("/complaints/:id", async function (req, res) {
-    const deleted = await Complaint.destroy({
-        where: {
-            id: req.params.id,
-            user_id: req.user.id,
-            status: "Reported"
-        }
+    const deleted = await sequelize.transaction(async transaction => {
+        const complaint = await Complaint.findOne({
+            where: { id: req.params.id, user_id: req.user.id, status: "Reported" },
+            transaction, lock: transaction.LOCK.UPDATE
+        });
+        if (!complaint) return null;
+        await complaint.destroy({ transaction });
+        return complaint;
     });
 
-    if (!deleted) {
-        return res.status(404).json({
-            message: "Complaint cannot be deleted"
-        });
-    }
+    if (!deleted) return res.status(404).json({ message: "Complaint cannot be deleted" });
+    // Remove the cloud asset after the database commit. The photo endpoint no longer grants access.
+    if (deleted.image_public_id) await images.remove(deleted.image_public_id).catch(() => console.error("Complaint photo cleanup failed"));
 
     res.json({ message: "Complaint deleted" });
 });

@@ -56,6 +56,10 @@ const User = sequelize.define("user", {
 const Allocation = sequelize.define("allocation", { check_in: { type: DataTypes.DATEONLY, allowNull: false }, check_out: DataTypes.DATEONLY });
 
 const Complaint = sequelize.define("complaint", {
+    visibility: { type: DataTypes.STRING(10), allowNull: false, defaultValue: "public", validate: { isIn: [["public", "private"]] } },
+    category: { type: DataTypes.STRING(80), allowNull: false, defaultValue: "Other" },
+    image_public_id: DataTypes.STRING,
+    image_format: DataTypes.STRING(10),
     title: DataTypes.STRING,
     description: DataTypes.TEXT,
     status: {
