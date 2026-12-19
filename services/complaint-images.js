@@ -146,12 +146,14 @@ async function download(complaint) {
         redirect: "error",
       },
     );
- } catch (err) {
-    console.error("Cloudinary download error:",
-        err.cause?.code || err.cause?.message || err.message);
+  } catch (err) {
+    console.error(
+      "Cloudinary download error:",
+      err.cause?.code || err.cause?.message || err.message,
+    );
 
     throw error("", 502);
-}
+  }
   if (
     !response.ok ||
     response.headers.get("content-type")?.split(";")[0] !==
